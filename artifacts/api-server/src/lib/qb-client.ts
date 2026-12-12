@@ -139,6 +139,7 @@ export async function queryQuickBooks(
   } catch (err) {
     if (!isAuthError(err)) {
       const code = (err as { code?: string })?.code;
+      logger.error({ err, query }, "QuickBooks query failed");
       throw new QbUpstreamError(
         (err as Error)?.message ?? "QuickBooks request failed",
         code,

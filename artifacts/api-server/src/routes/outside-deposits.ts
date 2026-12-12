@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { db, pool, outsideDepositsTable, outsideDepositTransactionsTable } from "@workspace/db";
 import { OUTSIDE_DEPOSIT_TEMPLATES } from "../outside-deposit-templates";
 import { escapeQbString, queryQuickBooks, QbNotConnectedError, QbUpstreamError } from "../lib/qb-client";
@@ -140,6 +140,32 @@ router.get("/outside-deposits", async (req, res): Promise<void> => {
   const rows = [...deposits.map(toResponse), ...transactions.map(toResponse)]
     .sort((a, b) => dateKey(a.date).localeCompare(dateKey(b.date)) || a.transaction_id.localeCompare(b.transaction_id));
   res.json({ templates, rows });
+});
+
+router.post("/outside-deposits/delete", async (req, res): Promise<void> => {
+  const ids = [...new Set((Array.isArray(req.body?.transactionIds) ? req.body.transactionIds : []).map((id: unknown) => String(id ?? "").trim()).filter(Boolean))];
+  if (ids.length === 0) {
+    res.status(400).json({ error: "Select at least one saved deposit to delete." });
+    return;
+  }
+  try {
+    const removed = await db.transaction(async tx => {
+      const parents = await tx.select({
+        transactionId: outsideDepositsTable.transactionId,
+        standardTransferId: outsideDepositsTable.standardTransferId,
+      }).from(outsideDepositsTable).where(inArray(outsideDepositsTable.transactionId, ids));
+      const transferIds = parents.map(row => row.standardTransferId).filter(Boolean);
+      const childFilter = transferIds.length > 0
+        ? or(inArray(outsideDepositTransactionsTable.transactionId, ids), inArray(outsideDepositTransactionsTable.standardTransferId, transferIds))
+        : inArray(outsideDepositTransactionsTable.transactionId, ids);
+      const transactions = await tx.delete(outsideDepositTransactionsTable).where(childFilter).returning({ transactionId: outsideDepositTransactionsTable.transactionId });
+      const deposits = await tx.delete(outsideDepositsTable).where(inArray(outsideDepositsTable.transactionId, ids)).returning({ transactionId: outsideDepositsTable.transactionId });
+      return { deposits: deposits.length, transactions: transactions.length };
+    });
+    res.json(removed);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : "Could not delete the saved deposits." });
+  }
 });
 
 function shiftIso(iso: string, days: number) {

@@ -6,6 +6,7 @@ import { getAuthorizedClient, getQbApiBase, getStoredToken } from "../lib/qb-cli
 const router: IRouter = Router();
 const UNDEPOSITED_FUNDS = "4";
 const BANK_CHARGES = "8";
+const ORIGINAL_DEPOSIT = "DepositOriginal";
 const ACCOUNTING_FIXES = "Accounting Fixes";
 const BATCH_BUILDER = "Batch Builder";
 const BATCH_ACTIONS = new Set(["Create", "Update", "Delete", "Copy"]);
@@ -58,6 +59,47 @@ function sameRecord(left: unknown, right: unknown): boolean {
     return true;
   }
   return left === right;
+}
+
+async function saveOriginalDeposit(realmId: string, deposit: Record<string, unknown>) {
+  const qbId = String(deposit.Id ?? "");
+  if (!qbId) return;
+  const existing = await db.select({ qbId: qbDocumentsTable.qbId }).from(qbDocumentsTable).where(and(
+    eq(qbDocumentsTable.realmId, realmId),
+    eq(qbDocumentsTable.entity, ORIGINAL_DEPOSIT),
+    eq(qbDocumentsTable.qbId, qbId),
+  ));
+  if (existing[0]) return;
+  await db.insert(qbDocumentsTable).values({
+    realmId,
+    entity: ORIGINAL_DEPOSIT,
+    qbId,
+    lastUpdatedTime: updatedTime(deposit),
+    payload: deposit,
+  });
+}
+
+async function originalDepositLines(realmId: string, depositId: string) {
+  const [row] = await db.select({ payload: qbDocumentsTable.payload }).from(qbDocumentsTable).where(and(
+    eq(qbDocumentsTable.realmId, realmId),
+    eq(qbDocumentsTable.entity, ORIGINAL_DEPOSIT),
+    eq(qbDocumentsTable.qbId, depositId),
+  ));
+  return Array.isArray(row?.payload?.Line) ? row.payload.Line as unknown[] : [];
+}
+
+function revenueLine(amount: number) {
+  return {
+    Amount: amount,
+    Description: "VENMO CASHOUT",
+    DetailType: "DepositLineDetail",
+    DepositLineDetail: { AccountRef: { value: "52" } },
+  };
+}
+
+function hasPaymentLink(line: unknown) {
+  const links = Array.isArray((line as { LinkedTxn?: unknown }).LinkedTxn) ? (line as { LinkedTxn: { TxnType?: string }[] }).LinkedTxn : [];
+  return links.some(link => String(link.TxnType ?? "").toLowerCase() === "payment");
 }
 
 async function saveDocument(realmId: string, entity: string, record: Record<string, unknown>) {
@@ -295,66 +337,37 @@ function moneyCents(value: unknown) {
   return Number.isFinite(amount) ? Math.round(amount * 100) : Number.NaN;
 }
 
-interface StoredDepositLine {
-  amountTotal: string | null
-  amountFee: string | null
-  amountNet: string | null
+function moneyNumber(value: unknown) {
+  const amount = Number(String(value ?? "").replace(/[^0-9.-]/g, ""));
+  return Number.isFinite(amount) ? amount : Number.NaN;
 }
 
-function storedSubsets(lines: StoredDepositLine[], targetCents: number) {
-  const found: StoredDepositLine[][] = [];
-  const chosen: StoredDepositLine[] = [];
-  const walk = (start: number, sum: number) => {
-    if (found.length > 12) return;
-    if (sum === targetCents && chosen.length > 0) {
-      found.push(chosen.slice());
-      return;
-    }
-    if (sum > targetCents) return;
-    for (let index = start; index < lines.length; index++) {
-      const amount = moneyCents(lines[index].amountTotal);
-      if (!Number.isFinite(amount)) continue;
-      chosen.push(lines[index]);
-      walk(index + 1, sum + amount);
-      chosen.pop();
-    }
-  };
-  if (Number.isFinite(targetCents)) walk(0, 0);
-  return found;
-}
-
-function assignStoredLines(payments: { paymentId: string; amount: number }[], lines: StoredDepositLine[]) {
-  const remaining = lines.slice();
-  const assigned = new Map<string, StoredDepositLine[]>();
-  const pending = payments.slice();
-  let moved = true;
-  while (moved && pending.length > 0) {
-    moved = false;
-    for (let index = 0; index < pending.length;) {
-      const subsets = storedSubsets(remaining, moneyCents(pending[index].amount));
-      const smallest = Math.min(...subsets.map(set => set.length));
-      const tight = subsets.filter(set => set.length === smallest);
-      if (tight.length !== 1) {
-        index += 1;
-        continue;
-      }
-      assigned.set(pending[index].paymentId, tight[0]);
-      const used = new Set(tight[0]);
-      for (let lineIndex = remaining.length - 1; lineIndex >= 0; lineIndex--) {
-        if (used.has(remaining[lineIndex])) remaining.splice(lineIndex, 1);
-      }
-      pending.splice(index, 1);
-      moved = true;
-    }
+async function paymentForInvoice(realmId: string, memo: string, fix: { paymentId: string; invoiceId: string; customerId: string; amount: number; txnDate: string }) {
+  if (fix.paymentId) {
+    const paymentBody = await qbRequest(`/payment/${fix.paymentId}`, "GET");
+    return recordOf(paymentBody, "Payment");
   }
-  return assigned;
+  if (!fix.invoiceId) throw new Error("A deposit line was matched to an invoice that has no id. Nothing was saved.");
+  if (!fix.customerId) throw new Error(`Invoice ${fix.invoiceId} has no customer, so a payment cannot be created. Nothing was saved.`);
+  if (!Number.isFinite(fix.amount) || fix.amount === 0) throw new Error(`Invoice ${fix.invoiceId} has no amount. Nothing was saved.`);
+  const created = await qbRequest("/payment", "POST", {
+    CustomerRef: { value: fix.customerId },
+    TotalAmt: fix.amount,
+    ...(fix.txnDate ? { TxnDate: fix.txnDate } : {}),
+    PrivateNote: memo,
+    DepositToAccountRef: { value: UNDEPOSITED_FUNDS },
+    Line: [{ Amount: fix.amount, LinkedTxn: [{ TxnId: fix.invoiceId, TxnType: "Invoice" }] }],
+  });
+  const payment = recordOf(created, "Payment");
+  await saveDocument(realmId, "Payment", payment);
+  return payment;
 }
 
-// Links each undeposited payment to the deposit already chosen for it, then stores both records.
+// Links each undeposited payment (or a payment created for a matched invoice) to the deposit already chosen for it, then stores both records.
 // A payment that does not equal its deposit amount needs a stored amount_fee. That fee is a deposit line to the chosen charge account.
 router.post("/qb/audit/submit-link", async (req, res): Promise<void> => {
   const memo = String(req.body?.memo ?? "").trim();
-  const fixes = Array.isArray(req.body?.fixes) ? req.body.fixes as { paymentId?: unknown; depositId?: unknown; accountName?: unknown; feeAmount?: unknown; feeAccountId?: unknown }[] : null;
+  const fixes = Array.isArray(req.body?.fixes) ? req.body.fixes as { paymentId?: unknown; invoiceId?: unknown; customerId?: unknown; txnDate?: unknown; totalAmt?: unknown; depositId?: unknown; accountName?: unknown; feeAmount?: unknown; feeAccountId?: unknown; transactionIds?: unknown }[] : null;
   if (!memo || !fixes || fixes.length === 0) {
     res.status(400).json({ error: "Send the memo and at least one proposed payment." });
     return;
@@ -369,55 +382,72 @@ router.post("/qb/audit/submit-link", async (req, res): Promise<void> => {
     isNull(qbAuditTable.reversedAt),
   ));
   const already = new Map(prior.map(row => [row.paymentId, row.depositId]));
-  const saved: { paymentId: string; depositId: string }[] = [];
+  const saved: { paymentId: string; invoiceId: string; depositId: string }[] = [];
   const seen = new Set<string>();
-  const pending: { paymentId: string; depositId: string; accountName: string; feeAccountId: string }[] = [];
+  const pending: { paymentId: string; invoiceId: string; customerId: string; amount: number; txnDate: string; depositId: string; accountName: string; feeAccountId: string; transactionIds: string[] }[] = [];
   for (const fix of fixes) {
     const paymentId = String(fix.paymentId ?? "");
+    const invoiceId = String(fix.invoiceId ?? "");
+    const key = paymentId || (invoiceId ? `invoice:${invoiceId}` : "");
     const depositId = String(fix.depositId ?? "");
-    if (!paymentId || seen.has(paymentId)) continue;
-    seen.add(paymentId);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
     if (!depositId) {
-      res.status(400).json({ saved, error: `Payment ${paymentId} has no deposit to update. Nothing was saved.` });
+      res.status(400).json({ saved, error: `${paymentId ? `Payment ${paymentId}` : `Invoice ${invoiceId}`} has no deposit to update. Nothing was saved.` });
       return;
     }
-    const existingDeposit = already.get(paymentId);
+    const existingDeposit = paymentId ? already.get(paymentId) : undefined;
     if (existingDeposit) {
-      saved.push({ paymentId, depositId: existingDeposit });
+      saved.push({ paymentId, invoiceId, depositId: existingDeposit });
       continue;
     }
     pending.push({
       paymentId,
+      invoiceId,
+      customerId: String(fix.customerId ?? ""),
+      amount: moneyNumber(fix.totalAmt),
+      txnDate: String(fix.txnDate ?? ""),
       depositId,
       accountName: String(fix.accountName ?? ""),
       feeAccountId: String(fix.feeAccountId ?? ""),
+      transactionIds: [...new Set((Array.isArray(fix.transactionIds) ? fix.transactionIds : []).map(id => String(id ?? "").trim()).filter(Boolean))],
     });
   }
   const grouped = new Map<string, typeof pending>();
   for (const fix of pending) grouped.set(fix.depositId, [...(grouped.get(fix.depositId) ?? []), fix]);
   try {
     for (const [depositId, group] of grouped) {
-      const prepared: { paymentId: string; payment: Record<string, unknown>; amount: number; fee: number; feeAccountId: string }[] = []
+      const prepared: { paymentId: string; invoiceId: string; payment: Record<string, unknown>; amount: number; fee: number; feeAccountId: string }[] = []
       const loaded: { fix: typeof group[number]; payment: Record<string, unknown>; amount: number }[] = []
       for (const fix of group) {
-        const paymentBody = await qbRequest(`/payment/${fix.paymentId}`, "GET");
-        const payment = recordOf(paymentBody, "Payment");
-        const amount = Number(payment.TotalAmt ?? 0);
-        if (!Number.isFinite(amount) || amount === 0) throw new Error(`Payment ${fix.paymentId} has no amount.`);
-        loaded.push({ fix, payment, amount });
+        const payment = await paymentForInvoice(token.realmId, memo, fix);
+        const paymentId = String(payment.Id ?? fix.paymentId);
+        const amount = Number(payment.TotalAmt ?? fix.amount);
+        if (!paymentId) throw new Error(`${fix.paymentId ? `Payment ${fix.paymentId}` : `Invoice ${fix.invoiceId}`} did not return a payment id.`);
+        if (!Number.isFinite(amount) || amount === 0) throw new Error(`Payment ${paymentId} has no amount.`);
+        loaded.push({ fix: { ...fix, paymentId }, payment, amount });
       }
-      const stored = await db.select({
-        amountTotal: outsideDepositTransactionsTable.amountTotal,
-        amountFee: outsideDepositTransactionsTable.amountFee,
-        amountNet: outsideDepositTransactionsTable.amountNet,
-      }).from(outsideDepositTransactionsTable).where(eq(outsideDepositTransactionsTable.depositId, depositId));
-      const assigned = assignStoredLines(loaded.map(item => ({ paymentId: item.fix.paymentId, amount: item.amount })), stored);
       const depositBody = await qbRequest(`/deposit/${depositId}`, "GET");
       const deposit = recordOf(depositBody, "Deposit");
+      await saveOriginalDeposit(token.realmId, deposit);
       for (const item of loaded) {
-        const saved = assigned.get(item.fix.paymentId) ?? [];
+        const saved = item.fix.transactionIds.length === 0 ? [] : await db.select({
+          amountTotal: outsideDepositTransactionsTable.amountTotal,
+          amountFee: outsideDepositTransactionsTable.amountFee,
+          amountNet: outsideDepositTransactionsTable.amountNet,
+        }).from(outsideDepositTransactionsTable).where(and(
+          eq(outsideDepositTransactionsTable.depositId, depositId),
+          inArray(outsideDepositTransactionsTable.transactionId, item.fix.transactionIds),
+        ));
         if (saved.length === 0) {
-          throw new Error(`Payment ${item.fix.paymentId} is ${item.amount.toFixed(2)} and no saved lines total that amount. No amount_fee is stored. Nothing was saved.`);
+          if (moneyCents(item.amount) !== moneyCents(deposit.TotalAmt)) {
+            throw new Error(`Payment ${item.fix.paymentId} was proposed for deposit ${depositId}, and no saved line was matched to that payment. Nothing was saved.`);
+          }
+          prepared.push({ paymentId: item.fix.paymentId, invoiceId: item.fix.invoiceId, payment: item.payment, amount: item.amount, fee: 0, feeAccountId: "" });
+          continue;
+        }
+        if (saved.length !== item.fix.transactionIds.length) {
+          throw new Error(`Payment ${item.fix.paymentId} was proposed for deposit ${depositId}, and a matched saved line is not on that deposit. Nothing was saved.`);
         }
         const singleWithoutNet = saved.length === 1 && (saved[0].amountNet == null || saved[0].amountNet === "");
         const depositAmount = singleWithoutNet
@@ -438,7 +468,7 @@ router.post("/qb/audit/submit-link", async (req, res): Promise<void> => {
           }
           if (!item.fix.feeAccountId) throw new Error(`Choose the charge account for payment ${item.fix.paymentId}. Nothing was saved.`);
         }
-        prepared.push({ paymentId: item.fix.paymentId, payment: item.payment, amount: item.amount, fee, feeAccountId: difference === 0 ? "" : (item.fix.feeAccountId || BANK_CHARGES) });
+        prepared.push({ paymentId: item.fix.paymentId, invoiceId: item.fix.invoiceId, payment: item.payment, amount: item.amount, fee, feeAccountId: difference === 0 ? "" : (item.fix.feeAccountId || BANK_CHARGES) });
       }
       const bank = deposit.DepositToAccountRef as { value?: string; name?: string } | undefined;
       const lines = prepared.flatMap(item => {
@@ -489,7 +519,7 @@ router.post("/qb/audit/submit-link", async (req, res): Promise<void> => {
         const refreshedBody = await qbRequest(`/payment/${item.paymentId}`, "GET");
         const refreshedPayment = recordOf(refreshedBody, "Payment");
         await saveDocument(token.realmId, "Payment", refreshedPayment);
-        const source = group.find(fix => fix.paymentId === item.paymentId);
+        const source = group.find(fix => fix.paymentId === item.paymentId || (item.invoiceId !== "" && fix.invoiceId === item.invoiceId));
         await db.insert(qbAuditTable).values({
           realmId: token.realmId,
           changedAt: new Date(),
@@ -508,7 +538,7 @@ router.post("/qb/audit/submit-link", async (req, res): Promise<void> => {
           companyName: company?.companyName ?? "",
           transactionType: ACCOUNTING_FIXES,
         });
-        saved.push({ paymentId: item.paymentId, depositId });
+        saved.push({ paymentId: item.paymentId, invoiceId: item.invoiceId, depositId });
       }
     }
   } catch (err) {
@@ -546,19 +576,15 @@ async function restoreLinkedDeposit(realmId: string, depositId: string, paymentI
   const deposit = (depositBody.Deposit ?? depositBody) as Record<string, unknown>;
   if (!deposit.Id) throw new Error(`Deposit ${depositId} was not found.`);
   const lines = Array.isArray(deposit.Line) ? deposit.Line : [];
-  const removedFee = lines.some(addedFeeLine);
   const kept = lines.filter(line => !lineLinksPayment(line, paymentId) && !addedFeeLine(line));
   const total = Number(deposit.TotalAmt ?? 0);
   const keptTotal = kept.reduce((sum, line) => sum + Number((line as { Amount?: number }).Amount ?? 0), 0);
   let nextLines = kept;
   if (moneyCents(keptTotal) !== moneyCents(total)) {
-    if (!removedFee) throw new Error(`Deposit ${depositId} linked an existing deposit, and its original line is not stored, so Reverse will not delete it.`);
-    nextLines = [{
-      Amount: total,
-      Description: "VENMO CASHOUT",
-      DetailType: "DepositLineDetail",
-      DepositLineDetail: { AccountRef: { value: "52" } },
-    }];
+    const original = await originalDepositLines(realmId, depositId);
+    if (original.length > 0 && !kept.some(hasPaymentLink)) nextLines = original;
+    else if (!kept.some(hasPaymentLink)) nextLines = [revenueLine(total)];
+    else nextLines = [...kept, revenueLine(total - keptTotal)];
   }
   const update: Record<string, unknown> = {
     Id: depositId,

@@ -10,6 +10,7 @@ import apiCollectionsRouter from "./api-collections";
 import transactionsRouter from "./transactions";
 import outsideDepositsRouter from "./outside-deposits";
 import bankingFeedRouter from "./banking-feed";
+import reconcileRouter from "./reconcile";
 
 const router: IRouter = Router();
 
@@ -24,5 +25,6 @@ router.use(apiCollectionsRouter);
 router.use(transactionsRouter);
 router.use(outsideDepositsRouter);
 router.use(bankingFeedRouter);
+router.use(reconcileRouter);
 
 export default router;

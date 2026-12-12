@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input"
 import { DateField, DATE_MACROS } from "@/components/GeneralLedgerBuilder"
 import { depositIdsOf, isPayment, loadDepositCleared, loadDeposits, loadPayments, paymentIdsOf, reviewRows, storeDocuments, type ReviewRow } from "@/lib/invoice-chain"
 import { invoiceIdsOf, loadInvoices, paymentIdsOfDeposits, reviewDepositRows } from "@/lib/deposit-chain"
-import { BANK_CHARGES_ACCOUNT, defaultFixMemo, depositLineSuggestions, invoicePaymentsAwaitingDeposit, matchUndepositedFunds, proposeChosenDeposits, proposeDirectPaymentFixes, stepOne, stepTwoMemo, stepTwoRows, STEP_ONE_DETAIL, STEP_ONE_NAME, STEP_TWO_DETAIL, STEP_TWO_NAME, undepositedPayments, unlinkedDeposits, type AnalysisStep, type OutsideDepositLine, type ProposedFix, type UnlinkedDeposit } from "@/lib/analysis"
+import { BANK_CHARGES_ACCOUNT, defaultFixMemo, depositLineSuggestions, invoicesForOutsideDeposits, matchUndepositedFunds, outsideInvoiceSuggestions, proposeChosenDeposits, proposeDirectPaymentFixes, stepOne, stepThreeMemo, stepTwoMemo, stepTwoRows, toDepositLineSuggestions, undepositedAwaiting, STEP_ONE_DETAIL, STEP_ONE_NAME, STEP_THREE_DETAIL, STEP_THREE_NAME, STEP_TWO_DETAIL, STEP_TWO_NAME, undepositedPayments, unlinkedDeposits, type AnalysisStep, type OutsideDepositLine, type ProposedFix, type UnlinkedDeposit } from "@/lib/analysis"
 import { qbList, qbQuery, qbQuote } from "@/lib/qb"
 import { formatCurrency } from "@/lib/utils"
 
@@ -27,14 +27,31 @@ interface Customer { id: string; name: string }
 const INVOICE_COLUMNS = ["Id", "DocNumber", "TxnDate", "LinkedTxn Id", "LinkedTxn Type", "Customer Id", "Customer Name", "Total"]
 const PAYMENT_COLUMNS = ["DepositToAccountRef", "TotalAmt", "Id", "TxnDate", "LinkedTxn Id", "LinkedTxn Type"]
 const DEPOSIT_COLUMNS = ["Id", "TxnDate", "TotalAmt", "ToAccountRef", "ToAccountRef Name", "Line Amount", "LinkedTxn Id", "LinkedTxn Type", "Clr = is_cleared"]
-const invoiceHead = { backgroundColor: "#DBEAFE", color: "#2563EB", boxShadow: "inset 0 -2px 0 #2563EB" }
-const invoiceCell = { backgroundColor: "#DBEAFE" }
-const paymentHead = { backgroundColor: "#DCFCE7", color: "#16A34A", boxShadow: "inset 0 -2px 0 #16A34A" }
-const paymentCell = { backgroundColor: "#DCFCE7" }
-const depositHead = { backgroundColor: "#F3E8FF", color: "#9333EA", boxShadow: "inset 0 -2px 0 #9333EA" }
-const depositCell = { backgroundColor: "#F3E8FF" }
-const matchHead = { backgroundColor: "#FEF2F2", color: "#DC2626", boxShadow: "inset 0 -2px 0 #DC2626" }
-const matchCell = { backgroundColor: "#FEF2F2", color: "#DC2626" }
+// QuickBooks records already stored. Solid header, tinted cells.
+const invoiceHead = { backgroundColor: "#2a78d6", color: "#ffffff", borderBottom: "2px solid transparent" }
+const invoiceCell = { backgroundColor: "#cde2fb" }
+const paymentHead = { backgroundColor: "#c25124", color: "#ffffff", borderBottom: "2px solid transparent" }
+const paymentCell = { backgroundColor: "#f7d8cb" }
+const depositHead = { backgroundColor: "#138e65", color: "#ffffff", borderBottom: "2px solid transparent" }
+const depositCell = { backgroundColor: "#bfebdb" }
+
+// Proposed changes. Tinted header, dashed underline, lighter italic cells.
+const invoiceHeadProposed = { backgroundColor: "#cde2fb", color: "#184f95", borderBottom: "2px dashed #2a78d6" }
+const invoiceCellProposed = { backgroundColor: "#e7f1fb", fontStyle: "italic" }
+const paymentHeadProposed = { backgroundColor: "#f7d8cb", color: "#863311", borderBottom: "2px dashed #c25124" }
+const paymentCellProposed = { backgroundColor: "#f9ece7", fontStyle: "italic" }
+const depositHeadProposed = { backgroundColor: "#bfebdb", color: "#065f49", borderBottom: "2px dashed #138e65" }
+const depositCellProposed = { backgroundColor: "#e2f4ed", fontStyle: "italic" }
+
+// Saved Venmo lines are outside QuickBooks.
+const venmoHead = { backgroundColor: "#eae9e4", color: "#52514e", borderBottom: "2px dotted #898781" }
+const venmoCell = { backgroundColor: "#f3f3f0", color: "#52514e" }
+
+// A row that has no payment match.
+const mismatchHead = { backgroundColor: "#d03b3b", color: "#ffffff", borderBottom: "2px solid transparent" }
+const mismatchCell = { backgroundColor: "#fad6d6", color: "#8e2626" }
+const matchHead = paymentHeadProposed
+const matchCell = paymentCellProposed
 
 type ChainGroup = "invoice" | "payment" | "deposit"
 const GROUP_TITLES: Record<ChainGroup, string> = { invoice: "Invoice", payment: "Payment", deposit: "Deposit" }
@@ -179,7 +196,7 @@ export default function AnalysisPage() {
   const [year, setYear] = useState(PRESET.year)
   const [startDate, setStartDate] = useState("")
   const [endDate, setEndDate] = useState("")
-  const [macro, setMacro] = useState("")
+  const [macro, setMacro] = useState("This Fiscal Year")
   const [fiscalStart, setFiscalStart] = useState(1)
   const [usedRange, setUsedRange] = useState("")
   const [busy, setBusy] = useState(false)
@@ -251,14 +268,59 @@ export default function AnalysisPage() {
   }, [customerOpen, accountOpen])
 
   const showPayments = chain === "deposit" || (rows?.some(r => isPayment(r.linkType)) ?? false)
-  const showDeposits = chain === "deposit" || analysisStep === 2 || (rows?.some(r => r.depositId) ?? false)
+  const showDeposits = chain === "deposit" || analysisStep === 2 || analysisStep === 3 || (rows?.some(r => r.depositId) ?? false)
   const groups: ChainGroup[] = chain === "deposit" ? ["deposit", "payment", "invoice"] : ["invoice", "payment", "deposit"]
   const visibleGroups = groups.filter(group => group === "invoice" || (group === "payment" ? showPayments : showDeposits))
+  const suggestions = useMemo(() => {
+    if (analysisStep !== 2 || !rows || !openDeposits) return []
+    const found = depositLineSuggestions(openDeposits, outsideLines, undepositedPayments(rows), undepositedAwaiting(rows))
+    if (accountIds.length === 0) return found
+    return found.filter(item => accountIds.includes(item.deposit.accountId) || (item.payment != null && accountIds.includes(item.payment.depositAccount)))
+  }, [analysisStep, rows, openDeposits, outsideLines, accountIds])
+  const invoiceSuggestions = useMemo(() => {
+    if (analysisStep !== 3 || !rows || !openDeposits) return []
+    const found = outsideInvoiceSuggestions(openDeposits, outsideLines, invoicesForOutsideDeposits(rows), customerIds)
+    if (accountIds.length === 0) return found
+    return found.filter(item => accountIds.includes(item.deposit.accountId))
+  }, [analysisStep, rows, openDeposits, outsideLines, accountIds, customerIds])
+  const suggestedDeposit = useMemo(() => {
+    const matches = new Map<string, string>()
+    if (analysisStep === 3) {
+      for (const item of invoiceSuggestions) {
+        if (!item.invoice || item.likelihood == null) continue
+        if (!matches.has(item.invoice.invoiceId)) matches.set(item.invoice.invoiceId, item.deposit.id)
+      }
+      return matches
+    }
+    const claimed = new Set<string>()
+    const take = (item: (typeof suggestions)[number], claimDeposit: boolean) => {
+      if (!item.payment || item.likelihood == null) return
+      const key = item.payment.paymentId
+      if (!key || matches.has(key)) return
+      if (claimDeposit && claimed.has(item.deposit.id)) return
+      matches.set(key, item.deposit.id)
+      if (claimDeposit) claimed.add(item.deposit.id)
+    }
+    for (const item of suggestions) if (item.outside) take(item, false)
+    for (const item of suggestions) if (item.outside && item.payment && item.likelihood != null) claimed.add(item.deposit.id)
+    for (const item of suggestions) take(item, true)
+    return matches
+  }, [analysisStep, suggestions, invoiceSuggestions])
   const shownRows = useMemo(() => {
     if (!rows) return rows
     let list: ReviewRow[]
     if (analysisStep === 1) list = stepOne(rows)
     else if (analysisStep === 2) list = openDeposits ? stepTwoRows(rows, matchUndepositedFunds(undepositedPayments(rows), openDeposits)) : []
+    else if (analysisStep === 3) {
+      const keys = new Set(invoiceSuggestions.filter(item => item.invoice && item.likelihood != null).map(item => item.invoice!.invoiceId))
+      for (const [key, depositId] of Object.entries(chosenDeposit)) if (depositId) keys.add(key)
+      const seen = new Set<string>()
+      list = rows.filter(row => {
+        if (!keys.has(row.id) || row.depositId || seen.has(row.id)) return false
+        seen.add(row.id)
+        return true
+      })
+    }
     else if (!missingOnly) list = rows
     else {
       const open = rows.filter(row => row.depositCleared.trim().toUpperCase() !== "R")
@@ -267,26 +329,20 @@ export default function AnalysisPage() {
         : open.filter(row => row.paymentId && !row.depositId && row.paymentLinkType.replace(/\s/g, "").toLowerCase() !== "creditmemo")
     }
     if (accountIds.length === 0) return list
-    return list.filter(row => accountIds.includes(row.depositAccount) || accountIds.includes(row.depositToAccountRefValue))
-  }, [rows, missingOnly, chain, analysisStep, accountIds, openDeposits])
-  const suggestions = useMemo(() => {
-    if (analysisStep !== 2 || !rows || !openDeposits) return []
-    const found = depositLineSuggestions(openDeposits, outsideLines, undepositedPayments(rows), invoicePaymentsAwaitingDeposit(rows))
-    if (accountIds.length === 0) return found
-    return found.filter(item => accountIds.includes(item.deposit.accountId) || (item.payment != null && accountIds.includes(item.payment.depositAccount)))
-  }, [analysisStep, rows, openDeposits, outsideLines, accountIds])
-  const suggestedDeposit = useMemo(() => {
-    const matches = new Map<string, string>()
-    for (const item of suggestions) {
-      if (!item.payment || item.likelihood == null || matches.has(item.payment.paymentId)) continue
-      matches.set(item.payment.paymentId, item.deposit.id)
+    if (analysisStep === 2 || analysisStep === 3) {
+      return list.filter(row => {
+        if (accountIds.includes(row.depositAccount) || accountIds.includes(row.depositToAccountRefValue)) return true
+        const depositId = suggestedDeposit.get(analysisStep === 3 ? row.id : row.paymentId) ?? ""
+        return (openDeposits ?? []).some(deposit => deposit.id === depositId && accountIds.includes(deposit.accountId))
+      })
     }
-    return matches
-  }, [suggestions])
-  const proposedDeposit = (paymentId: string) => {
-    if (Object.prototype.hasOwnProperty.call(chosenDeposit, paymentId)) return chosenDeposit[paymentId]
-    return suggestedDeposit.get(paymentId) ?? ""
+    return list.filter(row => accountIds.includes(row.depositAccount) || accountIds.includes(row.depositToAccountRefValue))
+  }, [rows, missingOnly, chain, analysisStep, accountIds, openDeposits, invoiceSuggestions, suggestedDeposit, chosenDeposit])
+  const proposedDeposit = (key: string) => {
+    if (Object.prototype.hasOwnProperty.call(chosenDeposit, key)) return chosenDeposit[key]
+    return suggestedDeposit.get(key) ?? ""
   }
+  const rowMatchKey = (row: ReviewRow) => analysisStep === 3 ? row.id : row.paymentId
 
   const loadOpenDeposits = async () => {
     if (!period.start && !period.end) return
@@ -330,8 +386,8 @@ export default function AnalysisPage() {
     setError(null)
     setProposals(null)
     setAnalysisStep(step)
-    setFixMemo(step === 2 ? stepTwoMemo() : defaultFixMemo())
-    if (step === 2 && openDeposits == null) void loadOpenDeposits()
+    setFixMemo(step === 3 ? stepThreeMemo() : step === 2 ? stepTwoMemo() : defaultFixMemo())
+    if ((step === 2 || step === 3) && openDeposits == null) void loadOpenDeposits()
   }
 
   const analyze = () => {
@@ -347,28 +403,41 @@ export default function AnalysisPage() {
       setError("Pull invoices before proposing a fix.")
       return
     }
-    if (analysisStep === 2) {
+    if (analysisStep === 2 || analysisStep === 3) {
       if (!openDeposits) {
         setError("Wait for the deposit lookup to finish.")
         return
       }
-      const seen = new Set<string>()
-      const choices: { paymentId: string; depositId: string }[] = []
-      for (const row of shownRows ?? []) {
-        if (!row.paymentId || seen.has(row.paymentId)) continue
-        const depositId = proposedDeposit(row.paymentId)
-        if (!depositId) continue
-        seen.add(row.paymentId)
-        choices.push({ paymentId: row.paymentId, depositId })
+      const seenPayments = new Set<string>()
+      const choices: { paymentId: string; invoiceId: string; depositId: string }[] = []
+      const addChoice = (paymentId: string, invoiceId: string, depositId: string) => {
+        const key = paymentId || invoiceId
+        if (!key || !depositId || seenPayments.has(key)) return
+        seenPayments.add(key)
+        choices.push({ paymentId, invoiceId, depositId })
+      }
+      if (analysisStep === 3) {
+        for (const item of invoiceSuggestions) {
+          if (!item.invoice || item.likelihood == null) continue
+          if (proposedDeposit(item.invoice.invoiceId) === item.deposit.id) addChoice(item.invoice.paymentId, item.invoice.invoiceId, item.deposit.id)
+        }
+        for (const row of shownRows ?? []) addChoice(row.paymentId, row.id, proposedDeposit(row.id))
+      } else {
+        for (const item of suggestions) {
+          if (!item.payment || !item.outside || item.likelihood == null) continue
+          if (proposedDeposit(item.payment.paymentId) === item.deposit.id) addChoice(item.payment.paymentId, item.payment.invoiceId, item.deposit.id)
+        }
+        for (const row of shownRows ?? []) addChoice(row.paymentId, row.id, proposedDeposit(row.paymentId))
       }
       if (choices.length === 0) {
         setError("Choose a proposed deposit before proposing a fix.")
         setProposals(null)
         return
       }
-      const fixes = proposeChosenDeposits(rows, choices, openDeposits, outsideLines)
+      const lineSuggestions = analysisStep === 3 ? toDepositLineSuggestions(invoiceSuggestions) : suggestions
+      const fixes = proposeChosenDeposits(rows, choices, openDeposits, lineSuggestions)
       setError(null)
-      setChargeAccounts(Object.fromEntries(fixes.filter(fix => fix.feeAmount).map(fix => [fix.paymentId, BANK_CHARGES_ACCOUNT])))
+      setChargeAccounts(Object.fromEntries(fixes.filter(fix => fix.feeAmount).map(fix => [fix.paymentId || fix.invoiceId, BANK_CHARGES_ACCOUNT])))
       setProposals(fixes)
       return
     }
@@ -405,37 +474,52 @@ export default function AnalysisPage() {
       setError(blocked.map(fix => fix.feeError).join(" "))
       return
     }
-    const missingCharge = proposals.find(fix => fix.feeAmount && !chargeAccounts[fix.paymentId])
+    const missingCharge = proposals.find(fix => fix.feeAmount && !chargeAccounts[fix.paymentId || fix.invoiceId])
     if (missingCharge) {
-      setError(`Choose the charge account for payment ${missingCharge.paymentId}.`)
+      setError(`Choose the charge account for ${missingCharge.paymentId ? `payment ${missingCharge.paymentId}` : `invoice ${missingCharge.invoiceId}`}.`)
       return
     }
     setSubmitting(true)
     setError(null)
     try {
-      const response = await fetch(`${import.meta.env.BASE_URL}api/qb/audit/${analysisStep === 2 ? "submit-link" : "submit"}`, {
+      const response = await fetch(`${import.meta.env.BASE_URL}api/qb/audit/${analysisStep === 1 ? "submit" : "submit-link"}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           memo: fixMemo.trim(),
           fixes: proposals.map(fix => ({
             paymentId: fix.paymentId,
+            invoiceId: fix.invoiceId,
+            customerId: fix.customerId,
+            txnDate: fix.txnDate,
+            totalAmt: fix.totalAmt,
             depositId: fix.depositId,
             originalAccount: fix.originalAccount,
             accountName: fix.depositToAccountRefName,
             feeAmount: fix.feeAmount,
-            feeAccountId: fix.feeAmount ? chargeAccounts[fix.paymentId] ?? "" : "",
+            feeAccountId: fix.feeAmount ? chargeAccounts[fix.paymentId || fix.invoiceId] ?? "" : "",
+            transactionIds: fix.transactionIds,
           })),
         }),
       })
       const body = await response.json()
-      const saved = new Set<string>((body.saved ?? []).map((item: { paymentId: string }) => item.paymentId))
-      if (saved.size > 0) {
-        const deposits = new Map<string, string>((body.saved ?? []).map((item: { paymentId: string; depositId: string }) => [item.paymentId, item.depositId]))
-        setRows(current => current?.map(row => saved.has(row.paymentId) ? { ...row, depositAccount: "4", depositId: deposits.get(row.paymentId) ?? row.depositId } : row) ?? current)
+      const savedRows = (body.saved ?? []) as { paymentId: string; invoiceId?: string; depositId: string }[]
+      const savedPayments = new Set(savedRows.map(item => item.paymentId))
+      const savedInvoices = new Set(savedRows.map(item => item.invoiceId).filter(Boolean) as string[])
+      if (savedRows.length > 0) {
+        const deposits = new Map(savedRows.flatMap(item => {
+          const pairs: [string, string][] = [[item.paymentId, item.depositId]]
+          if (item.invoiceId) pairs.push([item.invoiceId, item.depositId])
+          return pairs
+        }))
+        setRows(current => current?.map(row => {
+          const hit = savedRows.find(item => item.paymentId === row.paymentId || item.invoiceId === row.id)
+          if (!hit) return row
+          return { ...row, paymentId: hit.paymentId || row.paymentId, depositAccount: "4", depositId: hit.depositId }
+        }) ?? current)
         setOpenDeposits(current => current?.filter(deposit => ![...deposits.values()].includes(deposit.id)) ?? current)
-        setProposals(current => current?.filter(fix => !saved.has(fix.paymentId)) ?? null)
-        setNotice(`Saved ${saved.size} change${saved.size === 1 ? "" : "s"} to QuickBooks and the database.`)
+        setProposals(current => current?.filter(fix => !savedPayments.has(fix.paymentId) && !(fix.invoiceId && savedInvoices.has(fix.invoiceId))) ?? null)
+        setNotice(`Saved ${savedRows.length} change${savedRows.length === 1 ? "" : "s"} to QuickBooks and the database.`)
       }
       if (!response.ok || body.error) throw new Error(body.error ?? "Could not submit the proposed changes")
     } catch (e) {
@@ -645,9 +729,10 @@ export default function AnalysisPage() {
                 <select className="h-9 min-w-28 rounded-md border border-gray-200 bg-gray-50 px-3 text-sm" value={analysisStep} onChange={e => chooseStep(Number(e.target.value) as AnalysisStep)} data-testid="analysis-step">
                   <option value={1}>{STEP_ONE_NAME}</option>
                   <option value={2}>{STEP_TWO_NAME}</option>
+                  <option value={3}>{STEP_THREE_NAME}</option>
                 </select>
               )}
-              {analysisStep != null && <div className="flex h-9 items-center rounded-md border border-gray-200 bg-gray-50 px-3 text-sm" data-testid="analysis-step-detail">{analysisStep === 2 ? STEP_TWO_DETAIL : STEP_ONE_DETAIL}{stepTwoBusy ? " — looking up deposits" : ""}</div>}
+              {analysisStep != null && <div className="flex h-9 items-center rounded-md border border-gray-200 bg-gray-50 px-3 text-sm" data-testid="analysis-step-detail">{analysisStep === 3 ? STEP_THREE_DETAIL : analysisStep === 2 ? STEP_TWO_DETAIL : STEP_ONE_DETAIL}{stepTwoBusy ? " — looking up deposits" : ""}</div>}
             </div>
             <div className="space-y-3">
               <div className="flex flex-wrap items-end gap-3">
@@ -672,15 +757,15 @@ export default function AnalysisPage() {
       {error && <p className="text-sm text-rose-600">{error}</p>}
       {notice && <p className="text-sm text-muted-foreground">{notice}</p>}
 
-      {rows && analysisStep === 2 && (
+      {rows && (analysisStep === 2 || analysisStep === 3) && (
         <div className="space-y-6">
           <Card>
-            <div className="px-5 py-3 border-b text-sm font-semibold">Invoices ({shownRows?.length ?? 0} rows{usedRange ? `, ${usedRange}` : ""}, {STEP_TWO_DETAIL})</div>
+            <div className="px-5 py-3 border-b text-sm font-semibold">Invoices ({shownRows?.length ?? 0} rows{usedRange ? `, ${usedRange}` : ""}, {analysisStep === 3 ? STEP_THREE_DETAIL : STEP_TWO_DETAIL})</div>
             <div className="overflow-auto max-h-[500px]">
               <table className="text-xs w-full" data-testid="table-invoices">
                 <thead className="sticky top-0">
                   <tr>
-                    <th rowSpan={2} className="sticky left-0 z-20 w-0 px-2 py-2 whitespace-nowrap border-r bg-white" style={depositHead}>Proposed deposit</th>
+                    <th rowSpan={2} className="sticky left-0 z-20 w-0 px-2 py-2 whitespace-nowrap border-r" style={depositHeadProposed}>Proposed deposit</th>
                     <th rowSpan={2} className="text-right px-3 py-2 whitespace-nowrap bg-white">#</th>
                     <th colSpan={INVOICE_COLUMNS.length} className="text-left px-3 py-2 whitespace-nowrap" style={invoiceHead}>Invoice</th>
                     <th colSpan={PAYMENT_COLUMNS.length} className="text-left px-3 py-2 whitespace-nowrap" style={paymentHead}>Payment</th>
@@ -696,18 +781,19 @@ export default function AnalysisPage() {
                 </thead>
                 <tbody>
                   {(shownRows?.length ?? 0) === 0 ? (
-                    <tr><td className="px-3 py-4 text-muted-foreground" colSpan={INVOICE_COLUMNS.length + PAYMENT_COLUMNS.length + 2}>No payments in Undeposited Funds are missing a deposit.</td></tr>
+                    <tr><td className="px-3 py-4 text-muted-foreground" colSpan={INVOICE_COLUMNS.length + PAYMENT_COLUMNS.length + 2}>{analysisStep === 3 ? "No invoices matched these outside deposits." : "No payments in Undeposited Funds are missing a deposit."}</td></tr>
                   ) : shownRows?.map((r, i) => {
-                    const depositId = proposedDeposit(r.paymentId)
+                    const key = rowMatchKey(r)
+                    const depositId = proposedDeposit(key)
                     return (
                     <tr key={`${r.paymentId}-${r.id}-${r.linkId}-${i}`} className="border-t">
-                      <td className="sticky left-0 z-10 w-0 px-2 py-1.5 whitespace-nowrap border-r" style={depositCell}>
+                      <td className="sticky left-0 z-10 w-0 px-2 py-1.5 whitespace-nowrap border-r" style={depositCellProposed}>
                         <select
                           className="h-8 w-[9.5rem] rounded-md border bg-background px-1.5 text-xs"
                           value={(openDeposits ?? []).some(deposit => deposit.id === depositId) ? depositId : ""}
-                          onChange={e => setChosenDeposit(current => ({ ...current, [r.paymentId]: e.target.value }))}
+                          onChange={e => setChosenDeposit(current => ({ ...current, [key]: e.target.value }))}
                           disabled={openDeposits == null}
-                          data-testid={`select-proposed-deposit-${r.paymentId}`}
+                          data-testid={`select-proposed-deposit-${key}`}
                         >
                           <option value="">—</option>
                           {(openDeposits ?? []).map(deposit => (
@@ -726,34 +812,71 @@ export default function AnalysisPage() {
             </div>
           </Card>
           <Card>
-            <div className="px-5 py-3 border-b text-sm font-semibold">Deposits without a payment ({stepTwoBusy || openDeposits == null ? "…" : new Set(suggestions.map(item => item.deposit.id)).size})</div>
+            <div className="px-5 py-3 border-b text-sm font-semibold">{analysisStep === 3 ? "Connected outside deposits without payment / invoice" : "Deposits without a payment"} ({stepTwoBusy || openDeposits == null ? "…" : new Set((analysisStep === 3 ? invoiceSuggestions : suggestions).map(item => item.deposit.id)).size})</div>
             <div className="overflow-auto max-h-[500px]">
               <table className="text-xs w-full" data-testid="table-unlinked-deposits">
                 <thead className="sticky top-0">
                   <tr>
                     <th rowSpan={2} className="sticky left-0 z-20 text-right px-3 py-2 whitespace-nowrap border-r bg-white">#</th>
                     <th colSpan={7} className="text-left px-3 py-2 whitespace-nowrap" style={depositHead}>Deposit</th>
-                    <th colSpan={5} className="text-left px-3 py-2 whitespace-nowrap" style={invoiceHead}>Saved transaction</th>
-                    <th colSpan={6} className="text-left px-3 py-2 whitespace-nowrap" style={matchHead}>Potential payment match</th>
+                    <th colSpan={5} className="text-left px-3 py-2 whitespace-nowrap" style={venmoHead}>Saved transaction</th>
+                    {analysisStep === 3 ? (
+                      <th colSpan={6} className="text-left px-3 py-2 whitespace-nowrap" style={invoiceHead}>Invoice match</th>
+                    ) : (
+                      <th colSpan={6} className="text-left px-3 py-2 whitespace-nowrap" style={matchHead}>Potential payment match</th>
+                    )}
                   </tr>
                   <tr>
                     {["Id", "TxnDate", "TotalAmt", "ToAccountRef", "ToAccountRef Name", "Lines", "Customer"].map(heading => (
                       <th key={heading} className="text-left px-3 py-2 whitespace-nowrap" style={depositHead}>{heading}</th>
                     ))}
                     {["Deposit ID", "Date", "amount_total", "amount_fee", "amount_net"].map(heading => (
-                      <th key={heading} className="text-left px-3 py-2 whitespace-nowrap" style={invoiceHead}>{heading}</th>
+                      <th key={heading} className="text-left px-3 py-2 whitespace-nowrap" style={venmoHead}>{heading}</th>
                     ))}
-                    {["DepositToAccountRef", "TotalAmt", "Id", "TxnDate", "Why", "Likelihood"].map(heading => (
-                      <th key={heading} className="text-left px-3 py-2 whitespace-nowrap" style={{ ...matchHead, width: heading === "DepositToAccountRef" || heading === "Why" ? "22ch" : undefined }}>{heading}</th>
-                    ))}
+                    {analysisStep === 3
+                      ? ["Customer", "Total", "Id", "TxnDate", "Why", "Likelihood"].map(heading => (
+                        <th key={heading} className="text-left px-3 py-2 whitespace-nowrap" style={{ ...invoiceHead, width: heading === "Customer" || heading === "Why" ? "22ch" : undefined }}>{heading}</th>
+                      ))
+                      : ["DepositToAccountRef", "TotalAmt", "Id", "TxnDate", "Why", "Likelihood"].map(heading => (
+                        <th key={heading} className="text-left px-3 py-2 whitespace-nowrap" style={{ ...matchHead, width: heading === "DepositToAccountRef" || heading === "Why" ? "22ch" : undefined }}>{heading}</th>
+                      ))}
                   </tr>
                 </thead>
                 <tbody>
                   {stepTwoBusy || openDeposits == null ? (
                     <tr><td className="px-3 py-4 text-muted-foreground" colSpan={19}>Looking up deposits…</td></tr>
-                  ) : suggestions.length === 0 ? (
+                  ) : analysisStep === 3 && invoiceSuggestions.length === 0 ? (
+                    <tr><td className="px-3 py-4 text-muted-foreground" colSpan={19}>No connected outside deposits in this period are missing a payment or invoice.</td></tr>
+                  ) : analysisStep !== 3 && suggestions.length === 0 ? (
                     <tr><td className="px-3 py-4 text-muted-foreground" colSpan={19}>No deposits in this period are missing a payment.</td></tr>
-                  ) : suggestions.map((item, index) => (
+                  ) : analysisStep === 3 ? invoiceSuggestions.map((item, index) => {
+                    const suggestionCell = item.invoice ? invoiceCell : mismatchCell
+                    return (
+                    <tr key={`${item.deposit.id}-${item.outside.transactionId}-${index}`} className="border-t" data-testid={`unlinked-deposit-${item.deposit.id}`}>
+                      <td className="sticky left-0 z-10 px-3 py-1.5 whitespace-nowrap text-right tabular-nums border-r bg-white">{index + 1}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.id}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.txnDate}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={depositCell}>{formatCurrency(item.deposit.total)}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.accountId}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.accountName}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.lineAmounts.map(amount => formatCurrency(amount)).join(", ")}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.customerNames.join(", ")}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={venmoCell}>{item.outside.depositId}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={venmoCell}>{item.outside.date}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={venmoCell}>{formatCurrency(item.outside.amountTotal)}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={venmoCell}>{item.outside.amountFee == null ? "" : formatCurrency(item.outside.amountFee)}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={venmoCell}>{item.outside.amountNet == null ? "" : formatCurrency(item.outside.amountNet)}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...suggestionCell, width: "22ch", minWidth: "22ch" }}>{item.invoice?.customerName ?? ""}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={suggestionCell}>{item.invoice ? formatCurrency(item.invoice.invoiceTotal) : ""}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={suggestionCell}>{item.invoice?.invoiceId ?? ""}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={suggestionCell}>{item.invoice?.invoiceDate ?? ""}</td>
+                      <td className="px-3 py-1.5 whitespace-normal" style={{ ...suggestionCell, width: "22ch", minWidth: "22ch" }}>{item.reason}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap tabular-nums" style={suggestionCell}>{item.likelihood == null ? "" : `${item.likelihood}%`}</td>
+                    </tr>
+                    )
+                  }) : suggestions.map((item, index) => {
+                    const suggestionCell = item.payment ? matchCell : mismatchCell
+                    return (
                     <tr key={`${item.deposit.id}-${item.outside?.transactionId ?? "none"}-${index}`} className="border-t" data-testid={`unlinked-deposit-${item.deposit.id}`}>
                       <td className="sticky left-0 z-10 px-3 py-1.5 whitespace-nowrap text-right tabular-nums border-r bg-white">{index + 1}</td>
                       <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.id}</td>
@@ -763,19 +886,20 @@ export default function AnalysisPage() {
                       <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.accountName}</td>
                       <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.lineAmounts.map(amount => formatCurrency(amount)).join(", ")}</td>
                       <td className="px-3 py-1.5 whitespace-nowrap" style={depositCell}>{item.deposit.customerNames.join(", ")}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={invoiceCell}>{item.outside?.depositId ?? ""}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={invoiceCell}>{item.outside?.date ?? ""}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={invoiceCell}>{item.outside ? formatCurrency(item.outside.amountTotal) : ""}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={invoiceCell}>{item.outside?.amountFee == null ? "" : formatCurrency(item.outside.amountFee)}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={invoiceCell}>{item.outside?.amountNet == null ? "" : formatCurrency(item.outside.amountNet)}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...matchCell, width: "22ch", minWidth: "22ch" }}>{item.payment?.depositAccount ?? ""}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={matchCell}>{item.payment ? formatCurrency(item.payment.total) : ""}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={matchCell}>{item.payment?.paymentId ?? ""}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={matchCell}>{item.payment?.txnDate ?? ""}</td>
-                      <td className="px-3 py-1.5 whitespace-normal" style={{ ...matchCell, width: "22ch", minWidth: "22ch" }}>{item.reason}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap tabular-nums" style={matchCell}>{item.likelihood == null ? "" : `${item.likelihood}%`}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={venmoCell}>{item.outside?.depositId ?? ""}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={venmoCell}>{item.outside?.date ?? ""}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={venmoCell}>{item.outside ? formatCurrency(item.outside.amountTotal) : ""}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={venmoCell}>{item.outside?.amountFee == null ? "" : formatCurrency(item.outside.amountFee)}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={venmoCell}>{item.outside?.amountNet == null ? "" : formatCurrency(item.outside.amountNet)}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...suggestionCell, width: "22ch", minWidth: "22ch" }}>{item.payment?.depositAccount ?? ""}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={suggestionCell}>{item.payment ? formatCurrency(item.payment.total) : ""}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={suggestionCell}>{item.payment?.paymentId ?? ""}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={suggestionCell}>{item.payment?.txnDate ?? ""}</td>
+                      <td className="px-3 py-1.5 whitespace-normal" style={{ ...suggestionCell, width: "22ch", minWidth: "22ch" }}>{item.reason}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap tabular-nums" style={suggestionCell}>{item.likelihood == null ? "" : `${item.likelihood}%`}</td>
                     </tr>
-                  ))}
+                    )
+                  })}
                 </tbody>
               </table>
             </div>
@@ -783,7 +907,7 @@ export default function AnalysisPage() {
         </div>
       )}
 
-      {rows && analysisStep !== 2 && (
+      {rows && analysisStep !== 2 && analysisStep !== 3 && (
         <Card>
           <div className="px-5 py-3 border-b text-sm font-semibold">{chain === "deposit" ? "Deposits" : "Invoices"} ({shownRows?.length ?? 0} rows{usedRange ? `, ${usedRange}` : ""}{analysisStep === 1 ? `, ${STEP_ONE_DETAIL}` : missingOnly ? ", missing three way match" : ""})</div>
           <div className="overflow-auto max-h-[500px]">
@@ -826,72 +950,72 @@ export default function AnalysisPage() {
             <table className="text-xs w-full">
               <thead>
                 <tr>
-                  <th rowSpan={2} className="w-0 px-2 py-2 whitespace-nowrap text-left" style={depositHead}>Charge account</th>
-                  <th colSpan={5} className="text-left px-3 py-2 whitespace-nowrap" style={paymentHead}>Proposed Payment Update</th>
-                  <th colSpan={8} className="text-left px-3 py-2 whitespace-nowrap" style={depositHead}>Proposed Updated Deposit</th>
+                  <th rowSpan={2} className="w-0 px-2 py-2 whitespace-nowrap text-left" style={depositHeadProposed}>Charge account</th>
+                  <th colSpan={5} className="text-left px-3 py-2 whitespace-nowrap" style={paymentHeadProposed}>Proposed Payment Update</th>
+                  <th colSpan={8} className="text-left px-3 py-2 whitespace-nowrap" style={depositHeadProposed}>Proposed Updated Deposit</th>
                 </tr>
                 <tr>
                   {["Original DepositToAccountRef", "Proposed DepositToAccountRef", "TotalAmt", "Id", "TxnDate", "Id", "TxnDate", "TotalAmt", "ToAccountRef", "ToAccountRef Name", "Line Amount", "LinkedTxn Id", "LinkedTxn Type"].map((heading, index) => (
-                    <th key={`${heading}-${index}`} className="text-left px-3 py-2 whitespace-nowrap" style={index < 5 ? paymentHead : depositHead}>{heading}</th>
+                    <th key={`${heading}-${index}`} className="text-left px-3 py-2 whitespace-nowrap" style={index < 5 ? paymentHeadProposed : depositHeadProposed}>{heading}</th>
                   ))}
                 </tr>
               </thead>
               {proposals.map(fix => {
-                const chargeAccount = chargeAccounts[fix.paymentId] || BANK_CHARGES_ACCOUNT
+                const proposalKey = fix.paymentId || fix.invoiceId
+                const chargeAccount = chargeAccounts[proposalKey] || BANK_CHARGES_ACCOUNT
                 const chargeName = accounts.find(account => account.id === chargeAccount)?.name ?? (chargeAccount === BANK_CHARGES_ACCOUNT ? "Bank Charges" : chargeAccount)
-                const feeNumber = Number(fix.feeAmount.replace(/[^0-9.-]/g, ""))
                 const grouped = Boolean(fix.feeAmount || fix.feeError)
                 const edge = (edgeName: "top" | "bottom" | "left" | "right") => grouped ? { [`border${edgeName[0].toUpperCase()}${edgeName.slice(1)}`]: "2px solid #D1D5DB" } : {}
                 return (
-                  <Fragment key={fix.paymentId}>
-                  <tbody data-testid={`proposal-group-${fix.paymentId}`}>
+                  <Fragment key={proposalKey}>
+                  <tbody data-testid={`proposal-group-${proposalKey}`}>
                     <tr>
-                      <td className="w-0 px-2 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("top"), ...edge("left") }} />
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...paymentCell, ...edge("top") }}>{fix.originalAccount}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...paymentCell, ...edge("top") }}>{fix.proposedAccount}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...paymentCell, ...edge("top") }}>{fix.totalAmt}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...paymentCell, ...edge("top") }}>{fix.paymentId}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...paymentCell, ...edge("top") }}>{fix.txnDate}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("top") }}>{fix.depositId}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("top") }}>{fix.txnDate}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...depositCell, ...edge("top") }}>{fix.depositTotal || fix.totalAmt}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("top") }}>{fix.depositToAccountRef}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("top") }}>{fix.depositToAccountRefName}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...depositCell, ...edge("top") }}>{fix.lineAmount}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("top") }}>{fix.linkedTxnId}</td>
-                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("top"), ...edge("right"), ...(!fix.feeAmount && !fix.feeError ? edge("bottom") : {}) }}>{fix.linkedTxnType}</td>
+                      <td className="w-0 px-2 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("top"), ...edge("left") }} />
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...paymentCellProposed, ...edge("top") }}>{fix.originalAccount}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...paymentCellProposed, ...edge("top") }}>{fix.proposedAccount}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...paymentCellProposed, ...edge("top") }}>{fix.totalAmt}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...paymentCellProposed, ...edge("top") }}>{fix.paymentId || (fix.invoiceId ? `new for invoice ${fix.invoiceId}` : "")}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...paymentCellProposed, ...edge("top") }}>{fix.txnDate}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("top") }}>{fix.depositId}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("top") }}>{fix.txnDate}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...depositCellProposed, ...edge("top") }}>{fix.depositTotal || fix.totalAmt}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("top") }}>{fix.depositToAccountRef}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("top") }}>{fix.depositToAccountRefName}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...depositCellProposed, ...edge("top") }}>{fix.lineAmount}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("top") }}>{fix.linkedTxnId}</td>
+                      <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("top"), ...edge("right"), ...(!fix.feeAmount && !fix.feeError ? edge("bottom") : {}) }}>{fix.linkedTxnType}</td>
                     </tr>
                     {fix.feeAmount && (
                       <tr>
-                        <td className="w-0 px-2 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("left"), ...edge("bottom") }}>
+                        <td className="w-0 px-2 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("left"), ...edge("bottom") }}>
                           <select
                             className="h-8 w-[11rem] rounded-md border bg-background px-1.5 text-xs"
                             value={accounts.some(account => account.id === chargeAccount) ? chargeAccount : BANK_CHARGES_ACCOUNT}
-                            onChange={e => setChargeAccounts(current => ({ ...current, [fix.paymentId]: e.target.value }))}
-                            data-testid={`select-charge-account-${fix.paymentId}`}
+                            onChange={e => setChargeAccounts(current => ({ ...current, [proposalKey]: e.target.value }))}
+                            data-testid={`select-charge-account-${proposalKey}`}
                           >
                             {accounts.length === 0 && <option value={BANK_CHARGES_ACCOUNT}>Bank Charges</option>}
                             {accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
                           </select>
                         </td>
-                        <td className="px-3 py-1.5" style={edge("bottom")} />
-                        <td className="px-3 py-1.5" style={edge("bottom")} />
-                        <td className="px-3 py-1.5" style={edge("bottom")} />
-                        <td className="px-3 py-1.5" style={edge("bottom")} />
-                        <td className="px-3 py-1.5" style={edge("bottom")} />
-                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("bottom") }}>{fix.depositId}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("bottom") }}>{fix.txnDate}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...depositCell, ...edge("bottom") }}>{fix.depositTotal}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("bottom") }}>{chargeAccount}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("bottom") }}>{chargeName}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...depositCell, ...edge("bottom") }}>{Number.isFinite(feeNumber) ? formatCurrency(-Math.abs(feeNumber)) : fix.feeAmount}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("bottom") }} />
-                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCell, ...edge("bottom"), ...edge("right") }}>Bank Charges</td>
+                        <td className="px-3 py-1.5" style={{ ...paymentCellProposed, ...edge("bottom") }} />
+                        <td className="px-3 py-1.5" style={{ ...paymentCellProposed, ...edge("bottom") }} />
+                        <td className="px-3 py-1.5" style={{ ...paymentCellProposed, ...edge("bottom") }} />
+                        <td className="px-3 py-1.5" style={{ ...paymentCellProposed, ...edge("bottom") }} />
+                        <td className="px-3 py-1.5" style={{ ...paymentCellProposed, ...edge("bottom") }} />
+                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("bottom") }}>{fix.depositId}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("bottom") }}>{fix.txnDate}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...depositCellProposed, ...edge("bottom") }}>{fix.depositTotal}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("bottom") }}>{chargeAccount}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("bottom") }}>{chargeName}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={{ ...depositCellProposed, ...edge("bottom") }}>{fix.feeAmount}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("bottom") }} />
+                        <td className="px-3 py-1.5 whitespace-nowrap" style={{ ...depositCellProposed, ...edge("bottom"), ...edge("right") }}>Bank Charges</td>
                       </tr>
                     )}
                     {fix.feeError && (
                       <tr>
-                        <td colSpan={14} className="px-3 py-1.5 text-rose-600" style={{ ...edge("bottom"), ...edge("left"), ...edge("right") }}>{fix.feeError}</td>
+                        <td colSpan={14} className="px-3 py-1.5" style={{ ...mismatchCell, ...edge("bottom"), ...edge("left"), ...edge("right") }}>{fix.feeError}</td>
                       </tr>
                     )}
                   </tbody>

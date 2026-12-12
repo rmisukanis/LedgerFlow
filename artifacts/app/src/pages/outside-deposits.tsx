@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { CheckCircle2, AlertTriangle, Loader2 } from "lucide-react"
 
-import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { DateField, DATE_MACROS } from "@/components/GeneralLedgerBuilder"
@@ -100,11 +100,18 @@ function wholeId(value: string) {
 }
 
 function centsOf(value: string): number | null {
-  const text = value.trim()
+  let text = value.trim()
   if (!text) return null
-  const amount = Number(text.replace(/[$,]/g, ""))
+  const neg = /^\(.*\)$/.test(text)
+  text = text.replace(/[()$,]/g, "").replace(/[\u2212\u2013\u2014]/g, "-")
+  if (!text) return null
+  const amount = Number(text)
   if (!Number.isFinite(amount)) return null
-  return Math.round(amount * 100)
+  return Math.round((neg ? -Math.abs(amount) : amount) * 100)
+}
+
+function isStandardTransfer(type: string) {
+  return type.trim().toLowerCase() === "standard transfer"
 }
 
 function money(cents: number) {
@@ -136,7 +143,7 @@ function dayNumber(iso: string) {
 function matchDeposits(rows: Array<{ transaction_id: string; type: string; date: string; amount_net: string; amount_total: string }>, deposits: QbOpenDeposit[]) {
   const pairs: Array<{ transactionId: string; depositId: string; distance: number }> = []
   for (const row of rows) {
-    if (row.type !== "Standard Transfer") continue
+    if (!isStandardTransfer(row.type)) continue
     const amount = centsOf(row.amount_net) ?? centsOf(row.amount_total)
     const iso = isoOf(row.date)
     if (amount == null || !iso) continue
@@ -183,18 +190,24 @@ function readVenmo(text: string): { rows: Row[] } | { error: string } {
 
 function transferChecks(rows: Row[]): TransferCheck[] {
   const groups = new Map<string, Row[]>()
+  const add = (id: string, row: Row) => {
+    if (!id) return
+    const current = groups.get(id) ?? []
+    if (current.includes(row)) return
+    groups.set(id, [...current, row])
+  }
   for (const row of rows) {
-    if (!row.standard_transfer_id) continue
-    groups.set(row.standard_transfer_id, [...(groups.get(row.standard_transfer_id) ?? []), row])
+    if (isStandardTransfer(row.type)) add(row.transaction_id, row)
+    if (row.standard_transfer_id) add(row.standard_transfer_id, row)
   }
   return [...groups.entries()].map(([id, group]) => {
-    const transfers = group.filter(row => row.type === "Standard Transfer")
-    const others = group.filter(row => row.type !== "Standard Transfer")
+    const transfers = group.filter(row => isStandardTransfer(row.type))
+    const others = group.filter(row => !isStandardTransfer(row.type))
     const transfer = transfers[0]
     const transferCents = transfer ? centsOf(transfer.amount_net) : null
     const otherAmounts = others.map(row => centsOf(row.amount_net))
     const othersCents = otherAmounts.every(amount => amount != null) ? otherAmounts.reduce((sum, amount) => sum + (amount ?? 0), 0) : null
-    const matched = transfers.length === 1 && transferCents != null && othersCents != null && transferCents + othersCents === 0
+    const matched = transfers.length === 1 && transferCents != null && othersCents != null && Math.abs(transferCents) === Math.abs(othersCents)
     const note = transfers.length === 0
       ? "No Standard Transfer uses this id."
       : transfers.length > 1
@@ -203,7 +216,7 @@ function transferChecks(rows: Row[]): TransferCheck[] {
           ? "An amount_net cell is not a number."
           : matched
             ? "Standard Transfer amount_net matches the other rows."
-            : `Off by ${money((transferCents ?? 0) + (othersCents ?? 0))}.`
+            : `Off by ${money(Math.abs(transferCents ?? 0) - Math.abs(othersCents ?? 0))}.`
     return {
       id,
       date: transfer?.date ?? "",
@@ -243,6 +256,9 @@ export default function OutsideDeposits() {
   const [analyzeBusy, setAnalyzeBusy] = useState(false)
   const [linkBusy, setLinkBusy] = useState(false)
   const [linkError, setLinkError] = useState<string[] | null>(null)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [sqlText, setSqlText] = useState("")
   const [sqlColumns, setSqlColumns] = useState<string[]>([])
   const [sqlRows, setSqlRows] = useState<Record<string, string>[] | null>(null)
@@ -346,6 +362,7 @@ export default function OutsideDeposits() {
     setNotice(null)
     setQbDeposits(null)
     setChosenDeposit({})
+    setSelectedIds([])
     try {
       if (statement) {
         const response = await fetch(`${import.meta.env.BASE_URL}api/outside-deposits/query`, {
@@ -461,6 +478,38 @@ export default function OutsideDeposits() {
       setLinkError([err instanceof Error ? err.message : "Could not save the deposit links.", "Nothing was saved."])
     } finally {
       setLinkBusy(false)
+    }
+  }
+
+  const toggleSaved = (id: string) => {
+    setSelectedIds(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
+  }
+
+  const removeSelected = async () => {
+    if (selectedIds.length === 0) return
+    setDeleting(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const response = await fetch(`${import.meta.env.BASE_URL}api/outside-deposits/delete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transactionIds: selectedIds }),
+      })
+      const body = await response.json()
+      if (!response.ok) throw new Error(body.error ?? "Could not delete the saved deposits.")
+      const removed = new Set(selectedIds)
+      setAnalysisRows(current => current?.filter(row => !removed.has(row.transaction_id)) ?? null)
+      setSelectedIds([])
+      setConfirmDelete(false)
+      const deposits = Number(body.deposits ?? 0)
+      const transactions = Number(body.transactions ?? 0)
+      setNotice(`Deleted ${deposits} deposit${deposits === 1 ? "" : "s"} and ${transactions} linked transaction${transactions === 1 ? "" : "s"} from this app.`)
+    } catch (err) {
+      setConfirmDelete(false)
+      setError(err instanceof Error ? err.message : "Could not delete the saved deposits.")
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -604,6 +653,18 @@ export default function OutsideDeposits() {
         </CardContent>
       </Card>
 
+      <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>
+        <AlertDialogContent data-testid="dialog-delete-outside">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {selectedIds.length} saved deposit{selectedIds.length === 1 ? "" : "s"} from this app?</AlertDialogTitle>
+            <AlertDialogDescription>This removes the selected rows from the internal database. QuickBooks is not changed.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void removeSelected()} data-testid="button-confirm-delete-outside">OK</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <AlertDialog open={linkError != null} onOpenChange={open => { if (!open) setLinkError(null) }}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -645,13 +706,27 @@ export default function OutsideDeposits() {
 
       {mode === "analysis" && analysisRows && (
         <Card>
-          <div className="px-5 py-3 border-b text-sm font-semibold" data-testid="outside-analysis-title">
-            Saved deposits ({analysisRows.length}{analysisRange ? `, ${analysisRange}` : ""})
+          <div className="px-5 py-3 border-b flex flex-wrap items-center gap-3">
+            <Button type="button" variant="outline" onClick={() => setConfirmDelete(true)} disabled={selectedIds.length === 0 || deleting} data-testid="button-delete-outside">
+              {deleting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}Delete
+            </Button>
+            <span className="text-sm font-semibold" data-testid="outside-analysis-title">
+              Saved deposits ({analysisRows.length}{analysisRange ? `, ${analysisRange}` : ""})
+            </span>
           </div>
           <div className="overflow-auto max-h-[560px]">
             <table className="text-xs w-full" data-testid="table-outside-analysis">
               <thead className="bg-muted/50 sticky top-0">
                 <tr className="text-left">
+                  <th className="sticky left-0 z-20 w-0 px-3 py-2 bg-muted/50">
+                    <input
+                      type="checkbox"
+                      checked={analysisRows.length > 0 && selectedIds.length === analysisRows.length}
+                      onChange={() => setSelectedIds(selectedIds.length === analysisRows.length ? [] : analysisRows.map(row => row.transaction_id))}
+                      aria-label="Select all saved deposits"
+                      data-testid="checkbox-outside-all"
+                    />
+                  </th>
                   <th className="w-0 px-2 py-2 font-medium whitespace-nowrap">QuickBooks deposit</th>
                   <th className="px-3 py-2 font-medium whitespace-nowrap">Matched in QuickBooks</th>
                   <th className="px-3 py-2 font-medium whitespace-nowrap">Deposit ID</th>
@@ -660,11 +735,20 @@ export default function OutsideDeposits() {
                 </tr>
               </thead>
               <tbody>
-                {analysisRows.length === 0 && <tr><td className="px-3 py-4 text-muted-foreground" colSpan={VENMO_COLUMNS.length + 4}>No saved deposits in this period.</td></tr>}
+                {analysisRows.length === 0 && <tr><td className="px-3 py-4 text-muted-foreground" colSpan={VENMO_COLUMNS.length + 5}>No saved deposits in this period.</td></tr>}
                 {analysisRows.map((row, index) => {
                   const shown = shownDeposit(row)
                   return (
-                  <tr key={`${row.transaction_id}-${index}`} className="border-t" style={shown.fromAnalysis ? { backgroundColor: "#DCFCE7" } : row.type === "Standard Transfer" ? { backgroundColor: "#F3E8FF" } : undefined}>
+                  <tr key={`${row.transaction_id}-${index}`} className="border-t" style={shown.fromAnalysis ? { backgroundColor: "#DCFCE7" } : isStandardTransfer(row.type) ? { backgroundColor: "#F3E8FF" } : undefined}>
+                    <td className="sticky left-0 z-10 w-0 px-3 py-2 bg-white">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.includes(row.transaction_id)}
+                        onChange={() => toggleSaved(row.transaction_id)}
+                        aria-label={`Select ${row.transaction_id}`}
+                        data-testid={`checkbox-outside-${row.transaction_id}`}
+                      />
+                    </td>
                     <td className="w-0 px-2 py-2 whitespace-nowrap">
                       <select
                         className="h-8 w-[9.5rem] rounded-md border bg-background px-1.5 text-xs"
@@ -781,7 +865,7 @@ export default function OutsideDeposits() {
                 </thead>
                 <tbody>
                   {rows.map((row, index) => (
-                    <tr key={`${row.transaction_id}-${index}`} className="border-t" style={row.type === "Standard Transfer" ? { backgroundColor: "#F3E8FF" } : undefined}>
+                    <tr key={`${row.transaction_id}-${index}`} className="border-t" style={isStandardTransfer(row.type) ? { backgroundColor: "#F3E8FF" } : undefined}>
                       <td className="px-3 py-2 whitespace-nowrap">Venmo</td>
                       {VENMO_COLUMNS.map(name => {
                         const amount = MONEY.has(name) ? centsOf(row[name]) : null

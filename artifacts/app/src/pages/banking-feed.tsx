@@ -1,18 +1,26 @@
-import { useEffect, useMemo, useState } from "react"
+import { Fragment, useEffect, useMemo, useState } from "react"
 import { Loader2 } from "lucide-react"
 
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
 import { DateField, DATE_MACROS } from "@/components/GeneralLedgerBuilder"
 import { aiModelLabel, getAiModel, useAiModel } from "@/lib/ai-model"
+import { type ProposedFix } from "@/lib/analysis"
 import { macroRange } from "@/pages/analysis"
-import { qbList, qbQuery } from "@/lib/qb"
+import { qbList, qbQuery, qbQuote } from "@/lib/qb"
 import { formatCurrency } from "@/lib/utils"
 
 const label = "block text-xs font-semibold text-muted-foreground uppercase tracking-wider"
 const selectCls = "h-10 min-w-56 rounded-md border bg-background px-3 text-sm"
 const FEED = `${import.meta.env.BASE_URL}api/banking-feed`
+const UNDEPOSITED_FUNDS = "4"
+const paymentHeadProposed = { backgroundColor: "#f7d8cb", color: "#863311", borderBottom: "2px dashed #c25124" }
+const paymentCellProposed = { backgroundColor: "#f9ece7", fontStyle: "italic" as const }
+const depositHeadProposed = { backgroundColor: "#bfebdb", color: "#065f49", borderBottom: "2px dashed #138e65" }
+const depositCellProposed = { backgroundColor: "#e2f4ed", fontStyle: "italic" as const }
+const mismatchCell = { backgroundColor: "#fad6d6", color: "#8e2626" }
 
 interface BankAccount { id: string; name: string }
 interface FeedLine {
@@ -29,6 +37,9 @@ interface FeedLine {
   reason: string
 }
 interface ParsedLine { date: string; description: string; amount: string }
+interface FeedCandidate { entity: string; id: string; date: string; name: string; docNumber: string; customerId?: string; amount: string }
+interface LineCandidates { id: number; date: string; description: string; amount: string; candidates: FeedCandidate[] }
+interface CandidatePull { invoiceStart: string; invoiceEnd: string; invoices: FeedCandidate[]; lineCandidates: LineCandidates[] }
 
 function parseCsv(text: string): string[][] {
   const rows: string[][] = []
@@ -89,9 +100,53 @@ function readFile(grid: string[][]): ParsedLine[] {
   }).filter(line => line.date || line.description || line.amount)
 }
 
+function feedMemo(now = new Date()) {
+  const month = String(now.getMonth() + 1).padStart(2, "0")
+  return `Banking feed deposit ${month}/${now.getFullYear()}`
+}
+
+function candidateFor(line: FeedLine, pull: CandidatePull | null) {
+  const fromLine = pull?.lineCandidates.find(item => item.id === line.id)?.candidates.find(item => item.id === line.qbId && item.entity === line.qbEntity)
+  if (fromLine) return fromLine
+  if (line.qbEntity === "Invoice") return pull?.invoices.find(item => item.id === line.qbId)
+  return undefined
+}
+
+function proposalFor(line: FeedLine, customerId: string): ProposedFix {
+  const amount = Math.abs(Number(line.amount)).toFixed(2)
+  const invoice = line.qbEntity === "Invoice"
+  const payment = line.qbEntity === "Payment"
+  const already = line.action === "already_on_register" || line.qbEntity === "Deposit"
+  const bill = line.qbEntity === "Bill"
+  return {
+    paymentId: payment ? line.qbId : "",
+    invoiceId: invoice ? line.qbId : "",
+    customerId,
+    txnDate: line.date,
+    totalAmt: amount,
+    originalAccount: payment || invoice ? UNDEPOSITED_FUNDS : (line.qbEntity === "Deposit" ? line.bankAccountId : ""),
+    proposedAccount: UNDEPOSITED_FUNDS,
+    depositToAccountRef: line.bankAccountId,
+    depositToAccountRefName: line.bankAccountName,
+    lineAmount: amount,
+    linkedTxnId: payment ? line.qbId : (invoice ? `new for invoice ${line.qbId}` : line.qbId),
+    linkedTxnType: payment || invoice ? "Payment" : line.qbEntity,
+    depositId: line.qbEntity === "Deposit" ? line.qbId : "",
+    depositTotal: amount,
+    transactionIds: [],
+    feeAmount: "",
+    feeError: already
+      ? "Already on the register. Submit will not post this line."
+      : bill
+        ? "Bill payment is not posted from Banking Feed yet."
+        : "",
+  }
+}
+
 const ACTION_LABEL: Record<string, string> = {
   already_on_register: "Already on the register",
   link_payment: "Link the undeposited payment",
+  invoice_payment: "Apply to the open invoice",
   bill_payment: "Pay the open bill",
 }
 
@@ -132,6 +187,11 @@ export default function BankingFeed() {
   const [matching, setMatching] = useState(false)
   const [reviewing, setReviewing] = useState(false)
   const [pulling, setPulling] = useState(false)
+  const [candidatePull, setCandidatePull] = useState<CandidatePull | null>(null)
+  const [candidatesOpen, setCandidatesOpen] = useState(false)
+  const [proposals, setProposals] = useState<Record<number, ProposedFix>>({})
+  const [fixMemo, setFixMemo] = useState(feedMemo)
+  const [submitting, setSubmitting] = useState(false)
 
   useEffect(() => {
     void qbQuery("SELECT Id, Name FROM Account WHERE AccountType = 'Bank' MAXRESULTS 1000")
@@ -176,6 +236,7 @@ export default function BankingFeed() {
     setNotice(null)
     setRows(null)
     setSelected([])
+    setProposals({})
   }
 
   const onFile = async (file: File) => {
@@ -230,6 +291,13 @@ export default function BankingFeed() {
       })
       const body = await response.json()
       if (!response.ok) throw new Error(body.error ?? "Could not search QuickBooks")
+      setCandidatePull({
+        invoiceStart: String(body.invoiceStart ?? "2000-01-01"),
+        invoiceEnd: String(body.invoiceEnd ?? ""),
+        invoices: Array.isArray(body.invoices) ? body.invoices : [],
+        lineCandidates: Array.isArray(body.lineCandidates) ? body.lineCandidates : [],
+      })
+      setCandidatesOpen(false)
       await pull()
       const list = (body.rows ?? []) as FeedLine[]
       const matched = list.filter(line => line.status === "matched").length
@@ -256,6 +324,13 @@ export default function BankingFeed() {
       })
       const body = await response.json()
       if (!response.ok) throw new Error(body.error ?? `${modelName} could not review the leftovers`)
+      setCandidatePull({
+        invoiceStart: String(body.invoiceStart ?? "2000-01-01"),
+        invoiceEnd: String(body.invoiceEnd ?? ""),
+        invoices: Array.isArray(body.invoices) ? body.invoices : [],
+        lineCandidates: Array.isArray(body.lineCandidates) ? body.lineCandidates : [],
+      })
+      setCandidatesOpen(false)
       await pull()
       setNotice(`${modelName} identified ${body.identified ?? 0}. ${body.still ?? 0} still need a person. Nothing was posted to QuickBooks.`)
     } catch (e) {
@@ -276,14 +351,101 @@ export default function BankingFeed() {
       })
       const body = await response.json()
       if (!response.ok) throw new Error(body.error ?? "Could not update the line")
-      setRows(current => current?.map(line => line.id === id ? body.row : line) ?? current)
-      if (status === "accepted") setNotice("Accepted in this app. Nothing was posted to QuickBooks.")
+      const row = body.row as FeedLine
+      setRows(current => current?.map(line => line.id === id ? row : line) ?? current)
+      if (status !== "accepted") {
+        setProposals(current => {
+          const next = { ...current }
+          delete next[id]
+          return next
+        })
+        return
+      }
+      let customerId = candidateFor(row, candidatePull)?.customerId ?? ""
+      if (!customerId && row.qbEntity === "Invoice" && row.qbId) {
+        try {
+          const data = await qbQuery(`SELECT Id, CustomerRef FROM Invoice WHERE Id = '${qbQuote(row.qbId)}'`)
+          const invoice = qbList<{ CustomerRef?: { value?: string } }>(data, "Invoice")[0]
+          customerId = String(invoice?.CustomerRef?.value ?? "")
+        } catch {
+          customerId = ""
+        }
+      }
+      setProposals(current => ({ ...current, [id]: proposalFor(row, customerId) }))
+      setNotice("Accepted. Review the proposed update below the line, then Submit Proposal to post it.")
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not update the line")
     }
   }
 
+  const submitProposals = async () => {
+    const accepted = (rows ?? []).filter(line => line.status === "accepted" && proposals[line.id] && !proposals[line.id].feeError)
+    if (accepted.length === 0) {
+      setError("Accept a match before submitting. Already-on-register and bill lines are not posted.")
+      return
+    }
+    if (!fixMemo.trim()) {
+      setError("Enter a memo before submitting.")
+      return
+    }
+    setSubmitting(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const response = await fetch(`${FEED}/submit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          memo: fixMemo.trim(),
+          fixes: accepted.map(line => {
+            const fix = proposals[line.id]
+            return {
+              lineId: line.id,
+              paymentId: fix.paymentId,
+              invoiceId: fix.invoiceId,
+              customerId: fix.customerId,
+              txnDate: fix.txnDate,
+              totalAmt: fix.totalAmt,
+              originalAccount: fix.originalAccount,
+              accountName: fix.depositToAccountRefName,
+            }
+          }),
+        }),
+      })
+      const body = await response.json()
+      const savedRows = (body.saved ?? []) as { lineId: number; paymentId: string; invoiceId?: string; depositId: string }[]
+      if (savedRows.length > 0) {
+        const posted = new Set(savedRows.map(item => item.lineId))
+        setProposals(current => {
+          const next = { ...current }
+          for (const id of posted) delete next[id]
+          return next
+        })
+        await pull()
+      }
+      if (!response.ok || body.error) throw new Error(body.error ?? "Could not submit the proposals")
+      setNotice(`Posted ${savedRows.length} ${savedRows.length === 1 ? "proposal" : "proposals"} to QuickBooks and the audit tracker.`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not submit the proposals")
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const needsReview = rows?.some(line => line.status === "needs_review") ?? false
+  useEffect(() => {
+    if (!rows) return
+    setProposals(current => {
+      const next = { ...current }
+      let changed = false
+      for (const line of rows) {
+        if (line.status !== "accepted" || next[line.id] || line.reason.startsWith("Posted payment")) continue
+        next[line.id] = proposalFor(line, candidateFor(line, candidatePull)?.customerId ?? "")
+        changed = true
+      }
+      return changed ? next : current
+    })
+  }, [rows, candidatePull])
   const modelName = aiModelLabel(useAiModel())
   const allSelected = rows != null && rows.length > 0 && rows.every(line => selected.includes(line.id))
 
@@ -330,7 +492,7 @@ export default function BankingFeed() {
     <div className="space-y-6 pb-12">
       <div>
         <h1 className="text-3xl font-bold tracking-tight">Banking Feed</h1>
-        <p className="text-muted-foreground mt-1">Upload a bank statement, then match each line to a QuickBooks record. Accepting a line does not post it.</p>
+        <p className="text-muted-foreground mt-1">Upload a bank statement, then match each line to a QuickBooks record. Accept proposes the update. Submit Proposal posts accepted lines to QuickBooks.</p>
       </div>
       <Card>
         <CardContent className="p-5 space-y-4">
@@ -417,6 +579,71 @@ export default function BankingFeed() {
         </Card>
       )}
 
+      {candidatePull && (
+        <Card>
+          <div className="px-5 py-3 flex flex-wrap items-center gap-3">
+            <span className="text-sm font-semibold">
+              Open invoices pulled ({candidatePull.invoices.length}){candidatePull.invoiceStart && candidatePull.invoiceEnd ? ` — TxnDate ${candidatePull.invoiceStart} through ${candidatePull.invoiceEnd}` : ""}
+            </span>
+            <Button type="button" variant="outline" size="sm" onClick={() => setCandidatesOpen(open => !open)} data-testid="button-toggle-candidates">
+              {candidatesOpen ? "Hide query" : "Show all"}
+            </Button>
+          </div>
+          {candidatesOpen && (
+            <>
+              <div className="overflow-auto max-h-[280px] border-t">
+                <table className="text-xs w-full" data-testid="table-banking-invoices">
+                  <thead className="sticky top-0 bg-white">
+                    <tr>{["DocNumber", "Date", "Customer", "Balance", "Id"].map(heading => <th key={heading} className="text-left px-3 py-2 whitespace-nowrap">{heading}</th>)}</tr>
+                  </thead>
+                  <tbody>
+                    {candidatePull.invoices.length === 0 ? (
+                      <tr><td className="px-3 py-4 text-muted-foreground" colSpan={5}>The invoice query returned no open invoices.</td></tr>
+                    ) : candidatePull.invoices.map(invoice => (
+                      <tr key={`${invoice.entity}-${invoice.id}`} className="border-t">
+                        <td className="px-3 py-1.5 whitespace-nowrap">{invoice.docNumber || "—"}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap">{invoice.date}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap">{invoice.name || "—"}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums">{formatCurrency(Number(invoice.amount))}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap">{invoice.id}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {candidatePull.lineCandidates.map(line => (
+                <div key={line.id} className="border-t">
+                  <div className="px-5 py-2 text-xs font-semibold">
+                    Sent for {line.date} {line.description} {formatCurrency(Number(line.amount))} ({line.candidates.length} candidates)
+                  </div>
+                  <div className="overflow-auto max-h-[200px]">
+                    <table className="text-xs w-full">
+                      <thead className="sticky top-0 bg-white">
+                        <tr>{["Entity", "DocNumber", "Date", "Name", "Amount", "Id"].map(heading => <th key={heading} className="text-left px-3 py-2 whitespace-nowrap">{heading}</th>)}</tr>
+                      </thead>
+                      <tbody>
+                        {line.candidates.length === 0 ? (
+                          <tr><td className="px-3 py-3 text-muted-foreground" colSpan={6}>No candidates for this line.</td></tr>
+                        ) : line.candidates.map(item => (
+                          <tr key={`${item.entity}-${item.id}`} className="border-t">
+                            <td className="px-3 py-1.5 whitespace-nowrap">{item.entity}</td>
+                            <td className="px-3 py-1.5 whitespace-nowrap">{item.docNumber || "—"}</td>
+                            <td className="px-3 py-1.5 whitespace-nowrap">{item.date}</td>
+                            <td className="px-3 py-1.5 whitespace-nowrap">{item.name || "—"}</td>
+                            <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums">{formatCurrency(Number(item.amount))}</td>
+                            <td className="px-3 py-1.5 whitespace-nowrap">{item.id}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
+            </>
+          )}
+        </Card>
+      )}
+
       {rows !== null && (
         <Card>
           <div className="px-5 py-3 border-b flex flex-wrap items-center gap-3">
@@ -424,8 +651,21 @@ export default function BankingFeed() {
               {deleting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}Delete
             </Button>
             <span className="text-sm font-semibold">Statement lines ({rows.length})</span>
-            <Button type="button" onClick={() => void match()} disabled={matching || reviewing || rows.length === 0 || !bankAccountId} data-testid="button-match-banking" style={{ backgroundColor: "#143DB8", color: "#FFFFFF", borderColor: "#143DB8" }}>
+            <Button type="button" onClick={() => void match()} disabled={matching || reviewing || submitting || rows.length === 0 || !bankAccountId} data-testid="button-match-banking" style={{ backgroundColor: "#143DB8", color: "#FFFFFF", borderColor: "#143DB8" }}>
               {matching ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}Find matches
+            </Button>
+            <div className="space-y-1.5 min-w-64 flex-1 max-w-xl">
+              <label className={label} htmlFor="banking-fix-memo">Memo</label>
+              <Input id="banking-fix-memo" value={fixMemo} onChange={e => setFixMemo(e.target.value)} data-testid="input-banking-fix-memo" />
+            </div>
+            <Button
+              type="button"
+              onClick={() => void submitProposals()}
+              disabled={submitting || matching || reviewing || !Object.values(proposals).some(fix => !fix.feeError)}
+              data-testid="button-submit-banking-proposals"
+              style={{ backgroundColor: "#EA580C", color: "#FFFFFF", borderColor: "#EA580C" }}
+            >
+              {submitting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}Submit Proposal
             </Button>
             {needsReview && (
               <Button type="button" variant="outline" onClick={() => void review()} disabled={matching || reviewing} data-testid="button-review-banking">
@@ -446,8 +686,11 @@ export default function BankingFeed() {
               <tbody>
                 {rows.length === 0 ? (
                   <tr><td className="px-3 py-4 text-muted-foreground" colSpan={9}>No statement lines in this range.</td></tr>
-                ) : rows.map(line => (
-                  <tr key={line.id} className="border-t" data-testid={`banking-line-${line.id}`}>
+                ) : rows.map(line => {
+                  const fix = line.status === "accepted" ? proposals[line.id] : undefined
+                  return (
+                  <Fragment key={line.id}>
+                  <tr className="border-t" data-testid={`banking-line-${line.id}`}>
                     <td className="sticky left-0 z-10 w-0 px-3 py-1.5 bg-white">
                       <input type="checkbox" checked={selected.includes(line.id)} onChange={() => toggleLine(line.id)} aria-label={`Select ${line.description}`} data-testid={`checkbox-banking-${line.id}`} />
                     </td>
@@ -465,7 +708,50 @@ export default function BankingFeed() {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  {fix && (
+                    <tr data-testid={`proposal-row-${line.id}`}>
+                      <td colSpan={9} className="p-0">
+                        <table className="text-xs w-full">
+                          <thead>
+                            <tr>
+                              <th colSpan={5} className="text-left px-3 py-2 whitespace-nowrap" style={paymentHeadProposed}>Proposed Payment Update</th>
+                              <th colSpan={8} className="text-left px-3 py-2 whitespace-nowrap" style={depositHeadProposed}>Proposed Updated Deposit</th>
+                            </tr>
+                            <tr>
+                              {["Original DepositToAccountRef", "Proposed DepositToAccountRef", "TotalAmt", "Id", "TxnDate", "Id", "TxnDate", "TotalAmt", "ToAccountRef", "ToAccountRef Name", "Line Amount", "LinkedTxn Id", "LinkedTxn Type"].map((heading, index) => (
+                                <th key={`${heading}-${index}`} className="text-left px-3 py-2 whitespace-nowrap" style={index < 5 ? paymentHeadProposed : depositHeadProposed}>{heading}</th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={paymentCellProposed}>{fix.originalAccount}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={paymentCellProposed}>{fix.proposedAccount}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={paymentCellProposed}>{fix.totalAmt}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={paymentCellProposed}>{fix.paymentId || (fix.invoiceId ? `new for invoice ${fix.invoiceId}` : "")}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={paymentCellProposed}>{fix.txnDate}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={depositCellProposed}>{fix.depositId}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={depositCellProposed}>{fix.txnDate}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={depositCellProposed}>{fix.depositTotal || fix.totalAmt}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={depositCellProposed}>{fix.depositToAccountRef}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={depositCellProposed}>{fix.depositToAccountRefName}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap text-right tabular-nums" style={depositCellProposed}>{fix.lineAmount}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={depositCellProposed}>{fix.linkedTxnId}</td>
+                              <td className="px-3 py-1.5 whitespace-nowrap" style={depositCellProposed}>{fix.linkedTxnType}</td>
+                            </tr>
+                            {fix.feeError && (
+                              <tr>
+                                <td colSpan={13} className="px-3 py-1.5" style={mismatchCell}>{fix.feeError}</td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
+                  )
+                })}
               </tbody>
             </table>
           </div>

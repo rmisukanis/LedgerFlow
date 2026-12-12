@@ -28,6 +28,7 @@ const keptPages = [
   { id: "audit", paths: ["/audit"], Page: Audit },
   { id: "outside", paths: ["/outside-deposits"], Page: OutsideDeposits },
   { id: "banking", paths: ["/banking-feed"], Page: BankingFeed },
+  { id: "reconcile", paths: ["/reconcile"], Page: Reconcile },
 ]
 
 function Router() {
@@ -54,7 +55,6 @@ function Router() {
       {!activeId && (
         <Switch>
           <Route path="/batch" component={BatchBuilder} />
-          <Route path="/reconcile" component={Reconcile} />
           <Route component={NotFound} />
         </Switch>
       )}

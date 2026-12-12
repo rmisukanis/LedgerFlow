@@ -1,19 +1,22 @@
 import { Router, type IRouter } from "express";
-import { and, eq, gte, inArray, lte } from "drizzle-orm";
-import { bankingFeedLinesTable, db } from "@workspace/db";
-import { escapeQbString, queryQuickBooks, QbNotConnectedError, QbUpstreamError } from "../lib/qb-client";
+import { and, eq, gte, inArray, isNull, lte } from "drizzle-orm";
+import { bankingFeedLinesTable, db, qbAuditTable, qbDocumentsTable } from "@workspace/db";
+import { escapeQbString, getAuthorizedClient, getQbApiBase, getStoredToken, queryQuickBooks, QbNotConnectedError, QbUpstreamError } from "../lib/qb-client";
 
 const router: IRouter = Router();
 const UNDEPOSITED_FUNDS = "4";
+const ACCOUNTING_FIXES = "Accounting Fixes";
 const DAY = 4;
 
 type FeedRow = typeof bankingFeedLinesTable.$inferSelect;
 
 interface Candidate {
-  entity: "Deposit" | "Purchase" | "Payment" | "Bill"
+  entity: "Deposit" | "Purchase" | "Payment" | "Bill" | "Invoice"
   id: string
   date: string
   name: string
+  docNumber: string
+  customerId: string
   amountCents: number
 }
 
@@ -73,41 +76,122 @@ function toResponse(row: FeedRow) {
 
 function listOf(body: Record<string, unknown>, name: string) {
   const rows = body[name];
-  return Array.isArray(rows) ? rows as Record<string, unknown>[] : [];
+  if (Array.isArray(rows)) return rows as Record<string, unknown>[];
+  if (rows && typeof rows === "object") return [rows as Record<string, unknown>];
+  return [];
 }
 
-async function loadCandidates(bankAccountId: string, start: string, end: string) {
-  const [deposits, purchases, payments, bills] = await Promise.all([
-    qbList(`SELECT Id, TxnDate, TotalAmt, DepositToAccountRef FROM Deposit WHERE TxnDate >= '${start}' AND TxnDate <= '${end}' MAXRESULTS 1000`, "Deposit"),
-    qbList(`SELECT Id, TxnDate, TotalAmt, AccountRef, EntityRef FROM Purchase WHERE TxnDate >= '${start}' AND TxnDate <= '${end}' MAXRESULTS 1000`, "Purchase"),
-    qbList(`SELECT Id, TxnDate, TotalAmt, DepositToAccountRef, CustomerRef FROM Payment WHERE TxnDate >= '${start}' AND TxnDate <= '${end}' MAXRESULTS 1000`, "Payment"),
-    qbList(`SELECT Id, TxnDate, Balance, VendorRef FROM Bill WHERE TxnDate >= '${start}' AND TxnDate <= '${end}' AND Balance > '0' MAXRESULTS 1000`, "Bill"),
+function amountFits(item: { amountCents: number }, amount: number) {
+  return item.amountCents === amount || Math.abs(item.amountCents - amount) <= Math.max(100, Math.round(amount * 0.05));
+}
+
+function haystack(value: string) {
+  return value.toLowerCase().replace(/['’]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function compressed(value: string) {
+  return haystack(value).replace(/ /g, "");
+}
+
+function nameKeys(name: string) {
+  const parts = haystack(name).split(" ").filter(Boolean);
+  const keys = [compressed(name)];
+  if (parts.length >= 2) {
+    keys.push(parts[parts.length - 1] + parts[0].slice(0, 3));
+    keys.push(parts[0].slice(0, 3) + parts[parts.length - 1]);
+  }
+  return keys.filter(key => key.length >= 4);
+}
+
+function invoiceFromDescription(line: FeedRow, options: Candidate[]) {
+  const invoices = options.filter(item => item.entity === "Invoice");
+  if (invoices.length === 0) return undefined;
+  const hay = compressed(line.description);
+  const scored = invoices.map(item => {
+    let score = 0;
+    const doc = item.docNumber.trim().toLowerCase();
+    if (doc.length >= 3 && hay.includes(doc)) score += 4;
+    for (const key of nameKeys(item.name)) {
+      if (hay.includes(key) || key.includes(hay)) score += 2;
+      for (let i = 0; i <= key.length - 6; i++) if (hay.includes(key.slice(i, i + 6))) score += 1;
+    }
+    return { item, score };
+  }).filter(row => row.score > 0).sort((a, b) => b.score - a.score);
+  if (scored.length === 0) return undefined;
+  if (scored[1] && scored[0].score === scored[1].score) return undefined;
+  return scored[0].item;
+}
+
+function allowedPick(line: FeedRow, candidates: Candidate[], pick: { id?: number; entity?: string; qbId?: string } | undefined, openItems: boolean) {
+  const options = optionsFor(line, candidates, openItems);
+  const entity = String(pick?.entity ?? "").trim().toLowerCase();
+  const qbId = String(pick?.qbId ?? "").trim();
+  const alt = String(pick?.id ?? "").trim();
+  const allowed = options.find(item => {
+    if (entity && item.entity.toLowerCase() !== entity) return false;
+    return item.id === qbId || item.docNumber === qbId || item.id === alt || item.docNumber === alt;
+  });
+  if (allowed && entity) return allowed;
+  return invoiceFromDescription(line, options);
+}
+
+function toCandidate(item: Candidate) {
+  return { entity: item.entity, id: item.id, date: item.date, name: item.name, docNumber: item.docNumber, customerId: item.customerId, amount: (item.amountCents / 100).toFixed(2) };
+}
+
+function grokCandidate(item: Candidate) {
+  return { entity: item.entity, qbId: item.id, date: item.date, name: item.name, docNumber: item.docNumber, customerId: item.customerId, amount: (item.amountCents / 100).toFixed(2) };
+}
+
+async function loadCandidates(bankAccountId: string, start: string, end: string, openItems = false) {
+  const [deposits, purchases, payments, bills, invoices] = await Promise.all([
+    qbList(openItems
+      ? `SELECT Id, TxnDate, TotalAmt, DepositToAccountRef FROM Deposit MAXRESULTS 1000`
+      : `SELECT Id, TxnDate, TotalAmt, DepositToAccountRef FROM Deposit WHERE TxnDate >= '${start}' AND TxnDate <= '${end}' MAXRESULTS 1000`, "Deposit"),
+    qbList(openItems
+      ? `SELECT Id, TxnDate, TotalAmt, AccountRef, EntityRef FROM Purchase MAXRESULTS 1000`
+      : `SELECT Id, TxnDate, TotalAmt, AccountRef, EntityRef FROM Purchase WHERE TxnDate >= '${start}' AND TxnDate <= '${end}' MAXRESULTS 1000`, "Purchase"),
+    qbList(openItems
+      ? `SELECT Id, TxnDate, TotalAmt, DepositToAccountRef, CustomerRef FROM Payment WHERE TxnDate >= '2000-01-01' MAXRESULTS 1000`
+      : `SELECT Id, TxnDate, TotalAmt, DepositToAccountRef, CustomerRef FROM Payment WHERE TxnDate >= '${start}' AND TxnDate <= '${end}' MAXRESULTS 1000`, "Payment"),
+    qbList(openItems
+      ? `SELECT Id, TxnDate, Balance, VendorRef FROM Bill WHERE Balance > '0' MAXRESULTS 1000`
+      : `SELECT Id, TxnDate, Balance, VendorRef FROM Bill WHERE TxnDate >= '${start}' AND TxnDate <= '${end}' AND Balance > '0' MAXRESULTS 1000`, "Bill"),
+    qbList(openItems
+      ? `SELECT Id, DocNumber, TxnDate, TotalAmt, Balance, CustomerRef FROM Invoice WHERE Balance > '0' MAXRESULTS 1000`
+      : `SELECT Id, DocNumber, TxnDate, TotalAmt, Balance, CustomerRef FROM Invoice WHERE TxnDate >= '2000-01-01' AND TxnDate <= '${end}' AND Balance > '0' MAXRESULTS 1000`, "Invoice"),
   ]);
   return [
-    ...deposits.filter(row => String((row.DepositToAccountRef as { value?: string } | undefined)?.value ?? "") === bankAccountId).map(row => ({ entity: "Deposit" as const, id: String(row.Id ?? ""), date: String(row.TxnDate ?? ""), name: "", amountCents: cents(row.TotalAmt) })),
-    ...purchases.filter(row => String((row.AccountRef as { value?: string } | undefined)?.value ?? "") === bankAccountId).map(row => ({ entity: "Purchase" as const, id: String(row.Id ?? ""), date: String(row.TxnDate ?? ""), name: refName(row.EntityRef), amountCents: Math.abs(cents(row.TotalAmt)) })),
-    ...payments.filter(row => String((row.DepositToAccountRef as { value?: string } | undefined)?.value ?? "") === UNDEPOSITED_FUNDS).map(row => ({ entity: "Payment" as const, id: String(row.Id ?? ""), date: String(row.TxnDate ?? ""), name: refName(row.CustomerRef), amountCents: cents(row.TotalAmt) })),
-    ...bills.map(row => ({ entity: "Bill" as const, id: String(row.Id ?? ""), date: String(row.TxnDate ?? ""), name: refName(row.VendorRef), amountCents: cents(row.Balance) })),
+    ...deposits.filter(row => String((row.DepositToAccountRef as { value?: string } | undefined)?.value ?? "") === bankAccountId).map(row => ({ entity: "Deposit" as const, id: String(row.Id ?? ""), date: String(row.TxnDate ?? ""), name: "", docNumber: "", customerId: "", amountCents: cents(row.TotalAmt) })),
+    ...purchases.filter(row => String((row.AccountRef as { value?: string } | undefined)?.value ?? "") === bankAccountId).map(row => ({ entity: "Purchase" as const, id: String(row.Id ?? ""), date: String(row.TxnDate ?? ""), name: refName(row.EntityRef), docNumber: "", customerId: "", amountCents: Math.abs(cents(row.TotalAmt)) })),
+    ...payments.filter(row => String((row.DepositToAccountRef as { value?: string } | undefined)?.value ?? "") === UNDEPOSITED_FUNDS).map(row => ({ entity: "Payment" as const, id: String(row.Id ?? ""), date: String(row.TxnDate ?? ""), name: refName(row.CustomerRef), docNumber: "", customerId: String((row.CustomerRef as { value?: string } | undefined)?.value ?? ""), amountCents: cents(row.TotalAmt) })),
+    ...bills.map(row => ({ entity: "Bill" as const, id: String(row.Id ?? ""), date: String(row.TxnDate ?? ""), name: refName(row.VendorRef), docNumber: "", customerId: "", amountCents: cents(row.Balance) })),
+    ...invoices.map(row => {
+      const remaining = cents(row.Balance);
+      return { entity: "Invoice" as const, id: String(row.Id ?? ""), date: String(row.TxnDate ?? ""), name: refName(row.CustomerRef), docNumber: String(row.DocNumber ?? "").trim(), customerId: String((row.CustomerRef as { value?: string } | undefined)?.value ?? ""), amountCents: Number.isFinite(remaining) ? remaining : cents(row.TotalAmt) };
+    }),
   ].filter(item => item.id && item.date && Number.isFinite(item.amountCents));
 }
 
-function optionsFor(line: FeedRow, candidates: Candidate[]) {
+function optionsFor(line: FeedRow, candidates: Candidate[], openItems = false) {
   const amount = Math.abs(cents(line.amount));
   const moneyIn = cents(line.amount) > 0;
-  const description = line.description.toLowerCase();
-  return candidates.filter(item => {
-    if (moneyIn ? item.entity !== "Deposit" && item.entity !== "Payment" : item.entity !== "Purchase" && item.entity !== "Bill") return false;
-    if (Math.abs(dayNumber(line.txnDate) - dayNumber(item.date)) > 14) return false;
-    const exact = item.amountCents === amount;
-    const close = Math.abs(item.amountCents - amount) <= Math.max(100, Math.round(amount * 0.05));
-    const named = item.name.length >= 4 && description.includes(item.name.toLowerCase());
-    return exact || close || named;
-  }).slice(0, 20);
+  const invoices = candidates.filter(item => item.entity === "Invoice" && amountFits(item, amount));
+  const payments = candidates.filter(item => item.entity === "Payment" && amountFits(item, amount));
+  const bills = candidates.filter(item => item.entity === "Bill" && amountFits(item, amount));
+  const others = candidates.filter(item => {
+    if (item.entity === "Invoice" || item.entity === "Payment" || item.entity === "Bill") return false;
+    if (moneyIn ? item.entity !== "Deposit" : item.entity !== "Purchase") return false;
+    if (!openItems && Math.abs(dayNumber(line.txnDate) - dayNumber(item.date)) > 14) return false;
+    return amountFits(item, amount);
+  });
+  return [...invoices, ...payments, ...bills, ...others].slice(0, 20);
 }
 
 function actionFor(entity: string) {
   if (entity === "Deposit" || entity === "Purchase") return "already_on_register";
   if (entity === "Payment") return "link_payment";
+  if (entity === "Invoice") return "invoice_payment";
   if (entity === "Bill") return "bill_payment";
   return "";
 }
@@ -129,7 +213,7 @@ async function grokModel(base: string, key: string) {
   return ids[0];
 }
 
-const MATCH_INSTRUCTION = "You match bank statement lines to QuickBooks records. Reply with JSON only: {\"picks\":[{\"id\":number,\"entity\":\"Deposit\"|\"Purchase\"|\"Payment\"|\"Bill\"|\"\",\"qbId\":\"\",\"confidence\":\"high\"|\"low\",\"note\":\"\"}]}. Choose a record only from that line's candidates. Use high only when the description and amount are the same money. Otherwise leave entity and qbId blank.";
+const MATCH_INSTRUCTION = "You match bank statement lines to QuickBooks records. Reply with JSON only: {\"picks\":[{\"id\":number,\"entity\":\"Deposit\"|\"Purchase\"|\"Payment\"|\"Bill\"|\"Invoice\"|\"\",\"qbId\":\"\",\"confidence\":\"high\"|\"low\",\"note\":\"\"}]}. id is the bank line's id. qbId is that line's candidate qbId (the QuickBooks Id), not DocNumber. Choose a record only from that line's candidates. If candidates includes Invoice rows, pick one Invoice — an open Invoice is valid with no Payment. Bank descriptions may be masked (ChoMar is Mark Cho, AmysBirdSan is Amy's Bird Sanctuary); use that text to pick among same-amount invoices. Do not leave entity and qbId blank, and do not say there are no candidates, when Invoice rows are listed. Use high when you pick that invoice.";
 
 async function askGrok(user: string) {
   const key = process.env.GROK_API_KEY?.trim() ?? "";
@@ -168,7 +252,7 @@ function interactionText(body: Record<string, unknown>) {
 async function askGemini(user: string) {
   const key = process.env.GOOGLE_API_KEY?.trim() || process.env.GEMINI_API_KEY?.trim() || "";
   if (!key) throw new Error("Add GEMINI_API_KEY to the .env file, then restart the API.");
-  const model = process.env.GEMINI_MODEL?.trim() || "gemini-4-hydrogen";
+  const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
   const response = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-goog-api-key": key },
@@ -213,9 +297,9 @@ function decide(lines: FeedRow[], candidates: Candidate[]) {
   for (const line of lines) {
     const amount = cents(line.amount);
     const moneyIn = amount > 0;
-    const hits = candidates.filter(item => closeEnough(line.txnDate, item.date) && item.amountCents === Math.abs(amount) && (moneyIn ? item.entity === "Deposit" || item.entity === "Payment" : item.entity === "Purchase" || item.entity === "Bill"));
+    const hits = candidates.filter(item => closeEnough(line.txnDate, item.date) && item.amountCents === Math.abs(amount) && (moneyIn ? item.entity === "Deposit" || item.entity === "Payment" || item.entity === "Invoice" : item.entity === "Purchase" || item.entity === "Bill"));
     const register = hits.filter(item => item.entity === "Deposit" || item.entity === "Purchase");
-    const open = hits.filter(item => item.entity === "Payment" || item.entity === "Bill");
+    const open = hits.filter(item => item.entity === "Payment" || item.entity === "Bill" || item.entity === "Invoice");
     const pool = register.length > 0 ? register : open;
     if (pool.length === 0) {
       decisions.set(line.id, { status: "needs_review", action: "", qbEntity: "", qbId: "", reason: "No QuickBooks record has this amount within 4 days." });
@@ -239,14 +323,16 @@ function decide(lines: FeedRow[], candidates: Candidate[]) {
     const onRegister = chosen.entity === "Deposit" || chosen.entity === "Purchase";
     decisions.set(line.id, {
       status: "matched",
-      action: onRegister ? "already_on_register" : chosen.entity === "Payment" ? "link_payment" : "bill_payment",
+      action: onRegister ? "already_on_register" : chosen.entity === "Payment" ? "link_payment" : chosen.entity === "Invoice" ? "invoice_payment" : "bill_payment",
       qbEntity: chosen.entity,
       qbId: chosen.id,
       reason: onRegister
         ? `${chosen.entity} ${chosen.id} is already on this bank account${chosen.name ? ` for ${chosen.name}` : ""}.`
         : chosen.entity === "Payment"
           ? `Payment ${chosen.id} is in Undeposited Funds${chosen.name ? ` for ${chosen.name}` : ""}.`
-          : `Bill ${chosen.id} is still open${chosen.name ? ` for ${chosen.name}` : ""}.`,
+          : chosen.entity === "Invoice"
+            ? `Invoice ${chosen.id} is still open${chosen.name ? ` for ${chosen.name}` : ""}.`
+            : `Bill ${chosen.id} is still open${chosen.name ? ` for ${chosen.name}` : ""}.`,
     });
   }
   return decisions;
@@ -330,7 +416,16 @@ router.post("/banking-feed/match", async (req, res): Promise<void> => {
       await db.update(bankingFeedLinesTable).set(next).where(eq(bankingFeedLinesTable.id, line.id));
     }
     const rows = await db.select().from(bankingFeedLinesTable).where(eq(bankingFeedLinesTable.bankAccountId, bankAccountId)).orderBy(bankingFeedLinesTable.txnDate, bankingFeedLinesTable.id);
-    res.json({ rows: rows.map(toResponse), start, end, account });
+    res.json({
+      rows: rows.map(toResponse),
+      start,
+      end,
+      account,
+      invoiceStart: "2000-01-01",
+      invoiceEnd: end,
+      invoices: candidates.filter(item => item.entity === "Invoice").map(toCandidate),
+      lineCandidates: lines.map(line => ({ id: line.id, date: line.txnDate, description: line.description, amount: line.amount, candidates: optionsFor(line, candidates).map(toCandidate) })),
+    });
   } catch (err) {
     if (err instanceof QbNotConnectedError) {
       res.status(401).json({ error: "QuickBooks is not connected" });
@@ -361,18 +456,15 @@ router.post("/banking-feed/review", async (req, res): Promise<void> => {
     res.json({ rows: [], identified: 0, still: 0 });
     return;
   }
-  const dates = lines.map(line => line.txnDate).sort();
-  const start = shiftDate(dates[0], -14);
-  const end = shiftDate(dates[dates.length - 1], 14);
   try {
-    const candidates = await loadCandidates(bankAccountId, start, end);
+    const candidates = await loadCandidates(bankAccountId, "", "", true);
     const packets = lines.map(line => ({
       id: line.id,
       date: line.txnDate,
       description: line.description,
       amount: line.amount,
       flag: line.reason,
-      candidates: optionsFor(line, candidates).map(item => ({ entity: item.entity, id: item.id, date: item.date, name: item.name, amount: (item.amountCents / 100).toFixed(2) })),
+      candidates: optionsFor(line, candidates, true).map(grokCandidate),
     }));
     const rawText = provider === "gemini"
       ? await askGemini(JSON.stringify({ lines: packets }))
@@ -385,13 +477,13 @@ router.post("/banking-feed/review", async (req, res): Promise<void> => {
     const claimed = new Set<string>();
     let identified = 0;
     for (const line of lines) {
-      const pick = picks.get(line.id);
+      const pick = picks.get(line.id) ?? parsed.picks?.find(item => optionsFor(line, candidates, true).some(option => option.id === String(item.qbId ?? "") || option.docNumber === String(item.qbId ?? "")));
       const note = String(pick?.note ?? "").trim();
-      const entity = String(pick?.entity ?? "");
-      const qbId = String(pick?.qbId ?? "");
-      const allowed = optionsFor(line, candidates).find(item => item.entity === entity && item.id === qbId);
+      const allowed = allowedPick(line, candidates, pick, true);
+      const entity = allowed?.entity ?? "";
+      const qbId = allowed?.id ?? "";
       const claim = `${entity}:${qbId}`;
-      if (allowed && pick?.confidence === "high" && !claimed.has(claim)) {
+      if (allowed && !claimed.has(claim) && (pick?.confidence === "high" || allowed.entity === "Invoice" || allowed.entity === "Bill" || allowed.entity === "Payment")) {
         claimed.add(claim);
         identified += 1;
         await db.update(bankingFeedLinesTable).set({
@@ -399,14 +491,22 @@ router.post("/banking-feed/review", async (req, res): Promise<void> => {
           action: actionFor(entity),
           qbEntity: entity,
           qbId,
-          reason: note ? `${label}: ${note}` : `${label} matched ${entity} ${qbId}.`,
+          reason: note && !/no candidates/i.test(note) ? `${label}: ${note}` : `${label} matched ${entity} ${qbId}.`,
         }).where(eq(bankingFeedLinesTable.id, line.id));
         continue;
       }
       if (note) await db.update(bankingFeedLinesTable).set({ reason: `${label}: ${note}` }).where(eq(bankingFeedLinesTable.id, line.id));
     }
     const rows = await db.select().from(bankingFeedLinesTable).where(eq(bankingFeedLinesTable.bankAccountId, bankAccountId)).orderBy(bankingFeedLinesTable.txnDate, bankingFeedLinesTable.id);
-    res.json({ rows: rows.map(toResponse), identified, still: lines.length - identified });
+    res.json({
+      rows: rows.map(toResponse),
+      identified,
+      still: lines.length - identified,
+      invoiceStart: "",
+      invoiceEnd: "",
+      invoices: candidates.filter(item => item.entity === "Invoice").map(toCandidate),
+      lineCandidates: packets.map(packet => ({ id: packet.id, date: packet.date, description: packet.description, amount: packet.amount, candidates: packet.candidates })),
+    });
   } catch (err) {
     if (err instanceof QbNotConnectedError) {
       res.status(401).json({ error: "QuickBooks is not connected" });
@@ -445,6 +545,224 @@ router.post("/banking-feed/status", async (req, res): Promise<void> => {
   }
   const [saved] = await db.update(bankingFeedLinesTable).set({ status }).where(eq(bankingFeedLinesTable.id, id)).returning();
   res.json({ row: toResponse(saved) });
+});
+
+async function qbRequest(path: string, method: "GET" | "POST", body?: unknown) {
+  const client = await getAuthorizedClient();
+  const token = await getStoredToken();
+  if (!client || !token) throw new QbNotConnectedError();
+  const url = `${getQbApiBase()}/v3/company/${token.realmId}${path}?minorversion=75`;
+  try {
+    const response = await client.makeApiCall({
+      url,
+      method,
+      headers: method === "POST"
+        ? { Accept: "application/json", "Content-Type": "application/json" }
+        : { Accept: "application/json" },
+      body: method === "POST" ? body : undefined,
+    });
+    return (response.json ?? response.body) as Record<string, unknown>;
+  } catch (err) {
+    const failure = err as { message?: string; fault?: { errors?: { message?: string; detail?: string; code?: string }[] } };
+    const item = failure.fault?.errors?.[0];
+    const text = [item?.detail, item?.message, item?.code].filter(Boolean).join(" ");
+    throw new Error(text || failure.message || "QuickBooks request failed");
+  }
+}
+
+function recordOf(body: Record<string, unknown>, name: string) {
+  const record = (body[name] ?? body) as Record<string, unknown>;
+  if (!record?.Id) throw new Error(`QuickBooks did not return the ${name.toLowerCase()}.`);
+  return record;
+}
+
+async function saveDocument(realmId: string, entity: string, record: Record<string, unknown>) {
+  const qbId = String(record.Id ?? "");
+  if (!qbId) return;
+  const meta = record.MetaData as { LastUpdatedTime?: string } | undefined;
+  const qbTime = String(meta?.LastUpdatedTime ?? "");
+  const existing = await db.select({ qbId: qbDocumentsTable.qbId }).from(qbDocumentsTable).where(and(
+    eq(qbDocumentsTable.realmId, realmId),
+    eq(qbDocumentsTable.entity, entity),
+    eq(qbDocumentsTable.qbId, qbId),
+  ));
+  if (!existing[0]) {
+    await db.insert(qbDocumentsTable).values({ realmId, entity, qbId, lastUpdatedTime: qbTime, payload: record });
+    return;
+  }
+  await db.update(qbDocumentsTable).set({ lastUpdatedTime: qbTime, payload: record, storedAt: new Date() }).where(and(
+    eq(qbDocumentsTable.realmId, realmId),
+    eq(qbDocumentsTable.entity, entity),
+    eq(qbDocumentsTable.qbId, qbId),
+  ));
+}
+
+async function currentCompany() {
+  const token = await getStoredToken();
+  if (!token) return null;
+  let companyName = token.companyName?.trim() ?? "";
+  if (!companyName) {
+    const body = await qbRequest(`/companyinfo/${token.realmId}`, "GET");
+    const info = (body.CompanyInfo ?? body) as { CompanyName?: string };
+    companyName = String(info.CompanyName ?? "").trim();
+  }
+  return { realmId: token.realmId, companyName };
+}
+
+async function customerIdOfInvoice(invoiceId: string) {
+  const body = await qbRequest(`/invoice/${invoiceId}`, "GET");
+  const invoice = recordOf(body, "Invoice");
+  return String((invoice.CustomerRef as { value?: string } | undefined)?.value ?? "");
+}
+
+async function paymentForInvoice(realmId: string, memo: string, fix: { paymentId: string; invoiceId: string; customerId: string; amount: number; txnDate: string }) {
+  if (fix.paymentId) {
+    const paymentBody = await qbRequest(`/payment/${fix.paymentId}`, "GET");
+    return recordOf(paymentBody, "Payment");
+  }
+  if (!fix.invoiceId) throw new Error("This line was matched to an invoice that has no id. Nothing was saved.");
+  const customerId = fix.customerId || await customerIdOfInvoice(fix.invoiceId);
+  if (!customerId) throw new Error(`Invoice ${fix.invoiceId} has no customer, so a payment cannot be created. Nothing was saved.`);
+  if (!Number.isFinite(fix.amount) || fix.amount === 0) throw new Error(`Invoice ${fix.invoiceId} has no amount. Nothing was saved.`);
+  const created = await qbRequest("/payment", "POST", {
+    CustomerRef: { value: customerId },
+    TotalAmt: fix.amount,
+    ...(fix.txnDate ? { TxnDate: fix.txnDate } : {}),
+    PrivateNote: memo,
+    DepositToAccountRef: { value: UNDEPOSITED_FUNDS },
+    Line: [{ Amount: fix.amount, LinkedTxn: [{ TxnId: fix.invoiceId, TxnType: "Invoice" }] }],
+  });
+  const payment = recordOf(created, "Payment");
+  await saveDocument(realmId, "Payment", payment);
+  return payment;
+}
+
+// Posts accepted Invoice and Payment matches: create a UF payment for an invoice if needed, then create the bank deposit and write qb_audit the same way Analysis submit does.
+router.post("/banking-feed/submit", async (req, res): Promise<void> => {
+  const memo = String(req.body?.memo ?? "").trim();
+  const fixes = Array.isArray(req.body?.fixes) ? req.body.fixes as {
+    lineId?: unknown
+    paymentId?: unknown
+    invoiceId?: unknown
+    customerId?: unknown
+    txnDate?: unknown
+    totalAmt?: unknown
+    originalAccount?: unknown
+    accountName?: unknown
+  }[] : null;
+  if (!memo || !fixes || fixes.length === 0) {
+    res.status(400).json({ error: "Send the memo and at least one accepted proposal." });
+    return;
+  }
+  const token = await getStoredToken();
+  if (!token) {
+    res.status(401).json({ error: "QuickBooks is not connected" });
+    return;
+  }
+  const company = await currentCompany();
+  const prior = await db.select({ paymentId: qbAuditTable.paymentId, depositId: qbAuditTable.depositId }).from(qbAuditTable).where(and(
+    eq(qbAuditTable.realmId, token.realmId),
+    isNull(qbAuditTable.reversedAt),
+  ));
+  const already = new Map(prior.map(row => [row.paymentId, row.depositId]));
+  const saved: { lineId: number; paymentId: string; invoiceId: string; depositId: string }[] = [];
+  const seen = new Set<string>();
+  for (const fix of fixes) {
+    const lineId = Number(fix.lineId);
+    const paymentIdIn = String(fix.paymentId ?? "").trim();
+    const invoiceId = String(fix.invoiceId ?? "").trim();
+    const key = paymentIdIn || (invoiceId ? `invoice:${invoiceId}` : "");
+    if (!Number.isInteger(lineId) || !key || seen.has(key)) continue;
+    seen.add(key);
+    const [line] = await db.select().from(bankingFeedLinesTable).where(eq(bankingFeedLinesTable.id, lineId));
+    if (!line || line.status !== "accepted") {
+      res.status(saved.length ? 200 : 400).json({ saved, error: "Submit is only for accepted lines." });
+      return;
+    }
+    if (line.action === "already_on_register" || line.qbEntity === "Deposit" || line.qbEntity === "Purchase") continue;
+    if (line.qbEntity === "Bill") {
+      res.status(saved.length ? 200 : 400).json({ saved, error: "Bill payment is not posted from Banking Feed yet. Nothing was saved." });
+      return;
+    }
+    if (line.qbEntity !== "Invoice" && line.qbEntity !== "Payment") {
+      res.status(saved.length ? 200 : 400).json({ saved, error: `${line.qbEntity || "That match"} cannot be posted from Banking Feed. Nothing was saved.` });
+      return;
+    }
+    const amount = Number(fix.totalAmt ?? line.amount);
+    const txnDate = String(fix.txnDate ?? line.txnDate);
+    const bankAccount = line.bankAccountId;
+    const bankName = String(fix.accountName ?? line.bankAccountName);
+    if (!bankAccount || bankAccount === UNDEPOSITED_FUNDS || !txnDate || !Number.isFinite(amount) || amount === 0) {
+      res.status(saved.length ? 200 : 400).json({ saved, error: `Line ${lineId} is missing an account, date, or amount.` });
+      return;
+    }
+    try {
+      const payment = await paymentForInvoice(token.realmId, memo, {
+        paymentId: line.qbEntity === "Payment" ? (paymentIdIn || line.qbId) : paymentIdIn,
+        invoiceId: line.qbEntity === "Invoice" ? (invoiceId || line.qbId) : invoiceId,
+        customerId: String(fix.customerId ?? ""),
+        amount,
+        txnDate,
+      });
+      const paymentId = String(payment.Id ?? "");
+      if (!paymentId) throw new Error("QuickBooks did not return a payment id.");
+      const existingDeposit = already.get(paymentId);
+      if (existingDeposit) {
+        saved.push({ lineId, paymentId, invoiceId, depositId: existingDeposit });
+        continue;
+      }
+      const storedAccount = String((payment.DepositToAccountRef as { value?: string } | undefined)?.value ?? "");
+      if (storedAccount !== UNDEPOSITED_FUNDS) {
+        const moved = await qbRequest("/payment", "POST", {
+          Id: paymentId,
+          SyncToken: String(payment.SyncToken ?? "0"),
+          sparse: true,
+          DepositToAccountRef: { value: UNDEPOSITED_FUNDS },
+        });
+        await saveDocument(token.realmId, "Payment", recordOf(moved, "Payment"));
+      }
+      const depositResponse = await qbRequest("/deposit", "POST", {
+        TxnDate: txnDate,
+        PrivateNote: memo,
+        DepositToAccountRef: { value: bankAccount, name: bankName },
+        Line: [{ Amount: amount, LinkedTxn: [{ TxnId: paymentId, TxnType: "Payment", TxnLineId: "0" }] }],
+      });
+      const deposit = recordOf(depositResponse, "Deposit");
+      await saveDocument(token.realmId, "Deposit", deposit);
+      const refreshedBody = await qbRequest(`/payment/${paymentId}`, "GET");
+      const refreshedPayment = recordOf(refreshedBody, "Payment");
+      await saveDocument(token.realmId, "Payment", refreshedPayment);
+      const depositAccount = deposit.DepositToAccountRef as { value?: string; name?: string } | undefined;
+      await db.insert(qbAuditTable).values({
+        realmId: token.realmId,
+        changedAt: new Date(),
+        memo,
+        paymentId,
+        txnDate: String(refreshedPayment.TxnDate ?? txnDate),
+        totalAmt: Number(refreshedPayment.TotalAmt ?? amount).toFixed(2),
+        originalDepositAccount: String(fix.originalAccount ?? UNDEPOSITED_FUNDS),
+        updatedDepositAccount: UNDEPOSITED_FUNDS,
+        depositId: String(deposit.Id ?? ""),
+        depositToAccountRef: String(depositAccount?.value ?? bankAccount),
+        depositToAccountRefName: String(depositAccount?.name ?? bankName),
+        lineAmount: Number(amount).toFixed(2),
+        linkedTxnId: paymentId,
+        linkedTxnType: "Payment",
+        companyName: company?.companyName ?? "",
+        transactionType: ACCOUNTING_FIXES,
+      });
+      already.set(paymentId, String(deposit.Id ?? ""));
+      await db.update(bankingFeedLinesTable).set({
+        reason: `Posted payment ${paymentId} and deposit ${String(deposit.Id ?? "")}.`,
+      }).where(eq(bankingFeedLinesTable.id, lineId));
+      saved.push({ lineId, paymentId, invoiceId, depositId: String(deposit.Id ?? "") });
+    } catch (err) {
+      const message = err instanceof QbNotConnectedError ? "QuickBooks is not connected" : err instanceof Error ? err.message : `Line ${lineId} could not be saved.`;
+      res.status(saved.length ? 200 : (err instanceof QbNotConnectedError ? 401 : 502)).json({ saved, error: message });
+      return;
+    }
+  }
+  res.json({ saved });
 });
 
 export default router;

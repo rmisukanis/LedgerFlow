@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import * as XLSX from "xlsx"
-import { Download, Upload, Send, Loader2, Plus } from "lucide-react"
+import { Copy, Download, Upload, Send, Loader2, Plus } from "lucide-react"
 import { Input } from "@/components/ui/input"
 
 import { Button } from "@/components/ui/button"
@@ -443,6 +443,7 @@ export default function BatchBuilderPage() {
   const [editingBid, setEditingBid] = useState<number | null>(null)
   const [checkedBids, setCheckedBids] = useState<number[]>([])
   const [sending, setSending] = useState(false)
+  const [copied, setCopied] = useState(false)
   const [action, setAction] = useState<BatchAction>("Create")
   const [recordEntity, setRecordEntity] = useState("Bill")
   const [recordId, setRecordId] = useState("")
@@ -1015,7 +1016,7 @@ export default function BatchBuilderPage() {
               <Download className="w-4 h-4 mr-2" />4. Download Excel template
             </Button>
             <Button variant="outline" disabled={addedRows.length === 0} onClick={() => processRows(addedRowObjects())} data-testid="button-submit-added">
-              <Send className="w-4 h-4 mr-2" />Submit added records ({addedRows.length})
+              <Send className="w-4 h-4 mr-2" />Preview Batch ({addedRows.length})
             </Button>
             <label className="inline-flex items-center gap-2 h-10 px-4 rounded-md border text-sm font-medium cursor-pointer hover:bg-muted">
               <Upload className="w-4 h-4" />5. Upload filled file
@@ -1060,14 +1061,25 @@ export default function BatchBuilderPage() {
               </div>
             ))}
           </div>
-          <div className="px-5 py-3 border-b flex items-center justify-between">
+          <div className="px-5 py-3 border-b flex items-center justify-between gap-3">
             <span className="text-sm font-semibold">Batch JSON preview — {records.length} {entity} record{records.length === 1 ? "" : "s"} (sent 30 per request)</span>
-            <Button onClick={send} disabled={sending || problems.length > 0} data-testid="button-send-batch">
-              {sending ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Send className="w-4 h-4 mr-2" />}
-              Send to QuickBooks
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" onClick={() => {
+                const preview = JSON.stringify({ BatchItemRequest: records.map((r, j) => ({ bId: String(j + 1), operation: "create", [entity]: r })) }, null, 2)
+                void navigator.clipboard.writeText(preview).then(() => {
+                  setCopied(true)
+                  window.setTimeout(() => setCopied(false), 1500)
+                })
+              }} data-testid="button-copy-batch-json">
+                <Copy className="w-4 h-4 mr-2" />{copied ? "Copied" : "Copy JSON"}
+              </Button>
+              <Button onClick={send} disabled={sending || problems.length > 0} data-testid="button-send-batch">
+                {sending ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Send className="w-4 h-4 mr-2" />}
+                Send to QuickBooks
+              </Button>
+            </div>
           </div>
-          <pre className="p-5 text-xs font-mono overflow-auto max-h-[400px]">{JSON.stringify(
+          <pre className="p-5 text-xs font-mono overflow-auto max-h-[400px]" data-testid="batch-json-preview">{JSON.stringify(
             { BatchItemRequest: records.map((r, j) => ({ bId: String(j + 1), operation: "create", [entity]: r })) },
             null,
             2,

@@ -4,17 +4,21 @@ import { formatCurrency } from "@/lib/utils"
 // Account 4 is Undeposited Funds. A payment to any other account skipped that account and was coded straight to a bank.
 const UNDEPOSITED_FUNDS = "4"
 
-export type AnalysisStep = 1 | 2
+export type AnalysisStep = 1 | 2 | 3
 
 export const STEP_ONE_NAME = "Step One"
 export const STEP_ONE_DETAIL = "Invoices that have payments but are coded directly to deposits"
 export const STEP_TWO_NAME = "Step Two"
 export const STEP_TWO_DETAIL = "Undeposited funds without a connected deposit"
+export const STEP_THREE_NAME = "Step Three"
+export const STEP_THREE_DETAIL = "Connected outside deposits without payment / invoice"
 
 export const BANK_CHARGES_ACCOUNT = "8"
 
 export interface ProposedFix {
   paymentId: string
+  invoiceId: string
+  customerId: string
   txnDate: string
   totalAmt: string
   originalAccount: string
@@ -26,12 +30,14 @@ export interface ProposedFix {
   linkedTxnType: string
   depositId: string
   depositTotal: string
+  transactionIds: string[]
   feeAmount: string
   feeError: string
 }
 
 export interface UndepositedPayment {
   paymentId: string
+  invoiceId: string
   txnDate: string
   total: number
   customerId: string
@@ -72,6 +78,11 @@ export function stepTwoMemo(now = new Date()) {
   return `Connecting undeposited funds to bank deposits without a payment ${month}/${now.getFullYear()}`
 }
 
+export function stepThreeMemo(now = new Date()) {
+  const month = String(now.getMonth() + 1).padStart(2, "0")
+  return `Connecting outside deposits to invoices without a payment ${month}/${now.getFullYear()}`
+}
+
 function money(value: string) {
   const amount = Number(value.replace(/[^0-9.-]/g, ""))
   return Number.isFinite(amount) ? Math.round(amount * 100) / 100 : Number.NaN
@@ -92,7 +103,7 @@ export function undepositedPayments(rows: ReviewRow[]): UndepositedPayment[] {
   for (const row of rows) {
     if (!isUndepositedWithoutDeposit(row) || seen.has(row.paymentId)) continue
     seen.add(row.paymentId)
-    payments.push({ paymentId: row.paymentId, txnDate: row.paymentTxnDate, total: money(row.paymentTotal), customerId: row.customerId, customerName: row.customerName, depositAccount: row.depositAccount })
+    payments.push({ paymentId: row.paymentId, invoiceId: row.id, txnDate: row.paymentTxnDate, total: money(row.paymentTotal), customerId: row.customerId, customerName: row.customerName, depositAccount: row.depositAccount })
   }
   return payments
 }
@@ -221,8 +232,31 @@ export interface DepositLineSuggestion {
 }
 
 interface AwaitingPayment extends UndepositedPayment {
+  docNumber: string
+  invoiceDate: string
   invoiceTotal: number
   invoiceLineAmounts: number[]
+}
+
+export interface OutsideInvoiceSuggestion {
+  deposit: UnlinkedDeposit
+  outside: OutsideDepositLine
+  invoice: AwaitingPayment | null
+  reason: string
+  likelihood: number | null
+}
+
+const INVOICE_MATCH_DAYS = 7
+
+function claimKey(payment: Pick<AwaitingPayment, "paymentId" | "invoiceId">) {
+  return payment.paymentId || `invoice:${payment.invoiceId}`
+}
+
+function withinDays(left: string, right: string, days: number) {
+  const start = dayOf(left)
+  const end = dayOf(right)
+  if (!start || !end) return false
+  return Math.abs(Date.parse(`${start}T00:00:00Z`) - Date.parse(`${end}T00:00:00Z`)) / 86400000 <= days
 }
 
 function amountBag(values: number[]) {
@@ -240,17 +274,29 @@ function sameMoney(left: number, right: number) {
   return !Number.isNaN(left) && !Number.isNaN(right) && Math.round(Math.abs(left) * 100) === Math.round(Math.abs(right) * 100)
 }
 
+export function analysisRowKey(row: Pick<ReviewRow, "paymentId" | "id"> | Pick<UndepositedPayment, "paymentId" | "invoiceId">) {
+  if ("invoiceId" in row) return row.paymentId || row.invoiceId
+  return row.paymentId || row.id
+}
+
 export function invoicePaymentsAwaitingDeposit(rows: ReviewRow[]): AwaitingPayment[] {
   const seen = new Set<string>()
   const payments: AwaitingPayment[] = []
-  for (const row of rows) {
+  const add = (row: ReviewRow) => {
     const link = row.paymentLinkType.replace(/\s/g, "").toLowerCase()
-    if (!row.id || !row.paymentId || row.depositId || link === "creditmemo" || seen.has(row.paymentId)) continue
-    seen.add(row.paymentId)
+    if (!row.id || row.depositId || link === "creditmemo") return
+    const key = analysisRowKey(row)
+    if (!key || seen.has(key) || seen.has(`invoice:${row.id}`)) return
+    seen.add(key)
+    seen.add(`invoice:${row.id}`)
+    const paymentTotal = money(row.paymentTotal)
     payments.push({
       paymentId: row.paymentId,
-      txnDate: row.paymentTxnDate,
-      total: money(row.paymentTotal),
+      invoiceId: row.id,
+      docNumber: row.docNumber,
+      txnDate: row.paymentTxnDate || row.txnDate,
+      invoiceDate: row.txnDate,
+      total: Number.isNaN(paymentTotal) ? money(row.total) : paymentTotal,
       customerId: row.customerId,
       customerName: row.customerName,
       depositAccount: row.depositAccount,
@@ -258,7 +304,23 @@ export function invoicePaymentsAwaitingDeposit(rows: ReviewRow[]): AwaitingPayme
       invoiceLineAmounts: row.invoiceLineAmounts,
     })
   }
+  for (const row of rows) if (row.paymentId) add(row)
+  for (const row of rows) if (!row.paymentId) add(row)
   return payments
+}
+
+function sameDayAs(lineDate: string, payment: AwaitingPayment) {
+  const day = dayOf(lineDate)
+  if (!day) return false
+  return [payment.txnDate, payment.invoiceDate].some(date => dayOf(date) === day)
+}
+
+function nearInvoice(lineDate: string, payment: AwaitingPayment) {
+  const day = dayOf(lineDate)
+  if (!day) return true
+  const dates = [payment.txnDate, payment.invoiceDate].map(dayOf).filter(Boolean)
+  if (dates.length === 0) return true
+  return dates.some(date => withinDays(date, day, INVOICE_MATCH_DAYS))
 }
 
 export function depositLineSuggestions(deposits: UnlinkedDeposit[], lines: OutsideDepositLine[], payments: UndepositedPayment[], awaiting: AwaitingPayment[]): DepositLineSuggestion[] {
@@ -268,27 +330,26 @@ export function depositLineSuggestions(deposits: UnlinkedDeposit[], lines: Outsi
   const used = new Set<string>()
   const claim = (line: OutsideDepositLine) => {
     const amount = line.amountTotal
-    const day = dayOf(line.date)
-    const hits = awaiting.filter(payment => !used.has(payment.paymentId) && (sameMoney(amount, payment.total) || sameMoney(amount, payment.invoiceTotal)))
-    const sameDay = hits.filter(payment => day && dayOf(payment.txnDate) === day)
+    const hits = awaiting.filter(payment => !used.has(claimKey(payment)) && (sameMoney(amount, payment.total) || sameMoney(amount, payment.invoiceTotal)) && nearInvoice(line.date, payment))
+    const sameDay = hits.filter(payment => sameDayAs(line.date, payment))
     const pool = sameDay.length > 0 ? sameDay : hits
-    const paymentHits = pool.filter(payment => sameMoney(amount, payment.total))
+    const paymentHits = pool.filter(payment => payment.paymentId && sameMoney(amount, payment.total))
     const chosen = (paymentHits.length > 0 ? paymentHits : pool)[0]
     if (!chosen || (pool.length > 1 && sameDay.length !== 1 && hits.length !== 1)) {
-      return { payment: null, reason: "No invoice payment has this amount_total.", likelihood: null }
+      return { payment: null, reason: "No invoice has this amount_total within 7 days.", likelihood: null }
     }
-    used.add(chosen.paymentId)
-    const onPayment = sameMoney(amount, chosen.total)
-    const dated = Boolean(day) && dayOf(chosen.txnDate) === day
+    used.add(claimKey(chosen))
+    const onPayment = Boolean(chosen.paymentId) && sameMoney(amount, chosen.total)
+    const dated = sameDayAs(line.date, chosen)
     return {
       payment: chosen,
       reason: onPayment
-        ? dated ? "amount_total matches the payment on the same date." : "amount_total matches the payment."
-        : dated ? "amount_total matches the invoice on the same date." : "amount_total matches the invoice.",
+        ? dated ? "amount_total matches the payment on the same date." : "amount_total matches the payment within 7 days."
+        : dated ? "amount_total matches the invoice on the same date." : "amount_total matches the invoice within 7 days.",
       likelihood: hits.length === 1 ? 85 : 70,
     }
   }
-  return deposits.flatMap(deposit => {
+  return deposits.flatMap((deposit): DepositLineSuggestion[] => {
     const matched = byDeposit.get(deposit.id) ?? []
     if (matched.length === 0) {
       const suggestion = whole.get(deposit.id)
@@ -299,17 +360,91 @@ export function depositLineSuggestions(deposits: UnlinkedDeposit[], lines: Outsi
     if (open.length < 2) return rows
     const amounts = open.map(row => row.outside?.amountTotal ?? Number.NaN)
     const sum = Math.round(amounts.reduce((total, amount) => total + amount, 0) * 100) / 100
-    const hits = awaiting.filter(payment => !used.has(payment.paymentId) && sameMoney(sum, payment.total) && amountBag(payment.invoiceLineAmounts) === amountBag(amounts))
+    const lineDate = open[0]?.outside?.date ?? ""
+    const hits = awaiting.filter(payment => !used.has(claimKey(payment)) && (sameMoney(sum, payment.total) || sameMoney(sum, payment.invoiceTotal)) && amountBag(payment.invoiceLineAmounts) === amountBag(amounts) && nearInvoice(lineDate, payment))
     if (hits.length !== 1) return rows
     const chosen = hits[0]
-    used.add(chosen.paymentId)
+    used.add(claimKey(chosen))
     const grouped = {
       payment: chosen,
-      reason: "These lines total the payment, and each amount matches an invoice line.",
+      reason: chosen.paymentId
+        ? "These lines total the payment, and each amount matches an invoice line."
+        : "These lines total the invoice, and each amount matches an invoice line.",
       likelihood: 85,
     }
     return rows.map(row => row.payment ? row : { ...row, ...grouped })
   })
+}
+
+export function undepositedAwaiting(rows: ReviewRow[]): AwaitingPayment[] {
+  return invoicePaymentsAwaitingDeposit(rows).filter(item => Boolean(item.paymentId) && item.depositAccount === UNDEPOSITED_FUNDS)
+}
+
+export function invoicesForOutsideDeposits(rows: ReviewRow[]): AwaitingPayment[] {
+  return invoicePaymentsAwaitingDeposit(rows).filter(item => !item.paymentId || item.depositAccount === UNDEPOSITED_FUNDS || item.depositAccount === "")
+}
+
+function customersForDeposit(deposit: UnlinkedDeposit, presented: string[]) {
+  if (deposit.customerIds.length > 0 && presented.length > 0) return deposit.customerIds.filter(id => presented.includes(id))
+  if (deposit.customerIds.length > 0) return deposit.customerIds
+  return presented
+}
+
+export function outsideInvoiceSuggestions(deposits: UnlinkedDeposit[], lines: OutsideDepositLine[], invoices: AwaitingPayment[], presentedCustomerIds: string[] = []): OutsideInvoiceSuggestion[] {
+  const byDeposit = new Map<string, OutsideDepositLine[]>()
+  for (const line of lines) byDeposit.set(line.depositId, [...(byDeposit.get(line.depositId) ?? []), line])
+  const used = new Set<string>()
+  return deposits.flatMap((deposit): OutsideInvoiceSuggestion[] => {
+    const matched = byDeposit.get(deposit.id) ?? []
+    if (matched.length === 0) return []
+    const customers = customersForDeposit(deposit, presentedCustomerIds)
+    const pool = invoices.filter(invoice => customers.length === 0 || customers.includes(invoice.customerId))
+    const dateOk = (lineDate: string, invoice: AwaitingPayment) => !invoice.paymentId || nearInvoice(lineDate, invoice)
+    const claim = (line: OutsideDepositLine) => {
+      const amount = line.amountTotal
+      const hits = pool.filter(invoice => !used.has(claimKey(invoice)) && (sameMoney(amount, invoice.invoiceTotal) || sameMoney(amount, invoice.total)) && dateOk(line.date, invoice))
+      const unpaid = hits.filter(invoice => !invoice.paymentId)
+      const sameDay = hits.filter(invoice => invoice.paymentId && sameDayAs(line.date, invoice))
+      const chosenPool = unpaid.length > 0 ? unpaid : sameDay.length > 0 ? sameDay : hits
+      const chosen = chosenPool[0]
+      if (!chosen || (chosenPool.length > 1 && unpaid.length !== 1 && sameDay.length !== 1 && hits.length !== 1)) {
+        return { invoice: null, reason: "No invoice has this amount_total.", likelihood: null }
+      }
+      used.add(claimKey(chosen))
+      const reason = !chosen.paymentId
+        ? "amount_total matches the invoice."
+        : sameDayAs(line.date, chosen)
+          ? "amount_total matches the invoice on the same date."
+          : "amount_total matches the invoice within 7 days."
+      return { invoice: chosen, reason, likelihood: hits.length === 1 ? 85 : 70 }
+    }
+    const claimed = matched.map(outside => ({ deposit, outside, ...claim(outside) }))
+    const open = claimed.filter(row => !row.invoice)
+    if (open.length < 2) return claimed
+    const amounts = open.map(row => row.outside.amountTotal)
+    const sum = Math.round(amounts.reduce((total, amount) => total + amount, 0) * 100) / 100
+    const lineDate = open[0]?.outside.date ?? ""
+    const hits = pool.filter(invoice => !used.has(claimKey(invoice)) && (sameMoney(sum, invoice.invoiceTotal) || sameMoney(sum, invoice.total)) && amountBag(invoice.invoiceLineAmounts) === amountBag(amounts) && (!invoice.paymentId || nearInvoice(lineDate, invoice)))
+    if (hits.length !== 1) return claimed
+    const chosen = hits[0]
+    used.add(claimKey(chosen))
+    const grouped = {
+      invoice: chosen,
+      reason: "These lines total the invoice, and each amount matches an invoice line.",
+      likelihood: 85,
+    }
+    return claimed.map(row => row.invoice ? row : { ...row, ...grouped })
+  })
+}
+
+export function toDepositLineSuggestions(items: OutsideInvoiceSuggestion[]): DepositLineSuggestion[] {
+  return items.map(item => ({
+    deposit: item.deposit,
+    outside: item.outside,
+    payment: item.invoice,
+    reason: item.reason,
+    likelihood: item.likelihood,
+  }))
 }
 
 export function stepTwoRows(rows: ReviewRow[], matches: Map<string, UnlinkedDeposit>) {
@@ -340,6 +475,8 @@ export function proposeUndepositedMatches(rows: ReviewRow[], matches: Map<string
     seen.add(row.paymentId)
     fixes.push({
       paymentId: row.paymentId,
+      invoiceId: row.id,
+      customerId: row.customerId,
       txnDate: row.paymentTxnDate,
       totalAmt: row.paymentTotal,
       originalAccount: row.depositAccount,
@@ -351,6 +488,7 @@ export function proposeUndepositedMatches(rows: ReviewRow[], matches: Map<string
       linkedTxnType: "Payment",
       depositId: deposit.id,
       depositTotal: formatCurrency(deposit.total),
+      transactionIds: [],
       feeAmount: "",
       feeError: "",
     })
@@ -363,116 +501,105 @@ function cents(value: number) {
 }
 
 function parsedMoney(value: string) {
-  const amount = Number(String(value).replace(/[^0-9.-]/g, ""))
+  const text = String(value ?? "").replace(/[^0-9.-]/g, "")
+  if (!text || text === "-" || text === "." || text === "-.") return Number.NaN
+  const amount = Number(text)
   return Number.isFinite(amount) ? amount : Number.NaN
 }
 
-function lineSubsets(lines: OutsideDepositLine[], target: number) {
-  const targetCents = cents(target)
-  const found: OutsideDepositLine[][] = []
-  const chosen: OutsideDepositLine[] = []
-  const walk = (start: number, sum: number) => {
-    if (found.length > 12) return
-    if (sum === targetCents && chosen.length > 0) {
-      found.push(chosen.slice())
-      return
-    }
-    if (sum > targetCents) return
-    for (let index = start; index < lines.length; index++) {
-      const amount = cents(lines[index].amountTotal)
-      if (!Number.isFinite(amount)) continue
-      chosen.push(lines[index])
-      walk(index + 1, sum + amount)
-      chosen.pop()
-    }
-  }
-  if (Number.isFinite(targetCents)) walk(0, 0)
-  return found
-}
-
-// One saved line can equal a payment. Otherwise the lines whose amounts add up to that payment belong to it, and their fees add up too.
-function assignDepositLines(payments: { paymentId: string; amount: number }[], lines: OutsideDepositLine[]) {
-  const remaining = lines.slice()
-  const assigned = new Map<string, OutsideDepositLine[]>()
-  const pending = payments.slice()
-  let moved = true
-  while (moved && pending.length > 0) {
-    moved = false
-    for (let index = 0; index < pending.length;) {
-      const subsets = lineSubsets(remaining, pending[index].amount)
-      const smallest = Math.min(...subsets.map(set => set.length))
-      const tight = subsets.filter(set => set.length === smallest)
-      if (tight.length !== 1) {
-        index += 1
-        continue
-      }
-      assigned.set(pending[index].paymentId, tight[0])
-      const used = new Set(tight[0])
-      for (let lineIndex = remaining.length - 1; lineIndex >= 0; lineIndex--) {
-        if (used.has(remaining[lineIndex])) remaining.splice(lineIndex, 1)
-      }
-      pending.splice(index, 1)
-      moved = true
-    }
-  }
-  return assigned
-}
-
-function feeForLines(paymentId: string, payment: number, saved: OutsideDepositLine[], depositTotal: number) {
+function feeForLines(label: string, depositId: string, payment: number, saved: OutsideDepositLine[], depositTotal: number) {
+  const who = label.startsWith("invoice ") ? label : `Payment ${label}`
   if (saved.length === 0) {
-    return { feeAmount: "", feeError: `Payment ${paymentId} is ${formatCurrency(payment)} and no saved lines total that amount. No amount_fee is stored, so this proposal cannot be submitted.` }
+    if (cents(payment) === cents(depositTotal)) return { feeAmount: "", feeError: "" }
+    return { feeAmount: "", feeError: `${who} was proposed for deposit ${depositId}, and no saved line was matched. This proposal cannot be submitted.` }
   }
   const singleWithoutNet = saved.length === 1 && saved[0].amountNet == null
   const portion = singleWithoutNet ? depositTotal : saved.reduce((sum, line) => sum + (line.amountNet ?? Number.NaN), 0)
   if (!Number.isFinite(portion)) {
-    return { feeAmount: "", feeError: `Payment ${paymentId} is ${formatCurrency(payment)}. A saved line has no amount_net, so this proposal cannot be submitted.` }
+    return { feeAmount: "", feeError: `${who} is ${formatCurrency(payment)}. A saved line has no amount_net, so this proposal cannot be submitted.` }
   }
+  const fee = saved.reduce((sum, line) => sum + (line.amountFee ?? 0), 0)
+  const missingFee = saved.some(line => line.amountFee == null)
   const difference = cents(payment) - cents(portion)
   if (difference === 0) return { feeAmount: "", feeError: "" }
-  const fee = saved.reduce((sum, line) => sum + (line.amountFee ?? 0), 0)
-  if (saved.some(line => line.amountFee == null)) {
-    return { feeAmount: "", feeError: `Payment ${paymentId} is ${formatCurrency(payment)} and the deposit lines total ${formatCurrency(portion)}. No amount_fee is stored, so this proposal cannot be submitted.` }
+  if (missingFee) {
+    return { feeAmount: "", feeError: `${who} is ${formatCurrency(payment)} and the deposit lines total ${formatCurrency(portion)}. No amount_fee is stored, so this proposal cannot be submitted.` }
   }
   if (cents(fee) !== Math.abs(difference)) {
-    return { feeAmount: "", feeError: `Payment ${paymentId} is ${formatCurrency(payment)} and the deposit lines total ${formatCurrency(portion)}. The stored amount_fee is ${formatCurrency(fee)}, so this proposal cannot be submitted.` }
+    return { feeAmount: "", feeError: `${who} is ${formatCurrency(payment)} and the deposit lines total ${formatCurrency(portion)}. The stored amount_fee is ${formatCurrency(fee)}, so this proposal cannot be submitted.` }
   }
   return { feeAmount: formatCurrency(fee), feeError: "" }
 }
 
-// Links each chosen deposit to its payment. A difference has to be the saved amount_fee, summed when several lines make the payment.
-export function proposeChosenDeposits(rows: ReviewRow[], choices: { paymentId: string; depositId: string }[], deposits: UnlinkedDeposit[], lines: OutsideDepositLine[]): ProposedFix[] {
+function suggestionMatchesChoice(suggestion: DepositLineSuggestion, choice: { paymentId: string; invoiceId: string; depositId: string }) {
+  if (!suggestion.outside || suggestion.deposit.id !== choice.depositId || !suggestion.payment) return false
+  if (choice.paymentId) return suggestion.payment.paymentId === choice.paymentId
+  return Boolean(choice.invoiceId) && suggestion.payment.invoiceId === choice.invoiceId
+}
+
+function matchedInvoiceGross(suggestion: DepositLineSuggestion) {
+  const invoice = suggestion.payment as (UndepositedPayment & { invoiceTotal?: number }) | null
+  if (!invoice || invoice.paymentId) return Number.NaN
+  return typeof invoice.invoiceTotal === "number" ? invoice.invoiceTotal : Number.NaN
+}
+
+// Links each chosen deposit to its payment, or directly to an invoice when no payment exists. An invoice match uses the invoice gross, which is the saved deposit gross, and keeps amount_fee on the deposit.
+export function proposeChosenDeposits(rows: ReviewRow[], choices: { paymentId: string; invoiceId: string; depositId: string }[], deposits: UnlinkedDeposit[], suggestions: DepositLineSuggestion[]): ProposedFix[] {
   const byPayment = new Map<string, ReviewRow>()
-  for (const row of rows) if (row.paymentId && !byPayment.has(row.paymentId)) byPayment.set(row.paymentId, row)
-  const byDeposit = new Map(deposits.map(deposit => [deposit.id, deposit]))
-  const ready = choices.flatMap(choice => {
-    const row = byPayment.get(choice.paymentId)
-    const deposit = byDeposit.get(choice.depositId)
-    if (!row || !deposit) return []
-    return [{ choice, row, deposit, payment: parsedMoney(row.paymentTotal) }]
-  })
-  const assigned = new Map<string, OutsideDepositLine[]>()
-  const depositIds = [...new Set(ready.map(item => item.deposit.id))]
-  for (const depositId of depositIds) {
-    const group = ready.filter(item => item.deposit.id === depositId)
-    const saved = assignDepositLines(group.map(item => ({ paymentId: item.choice.paymentId, amount: item.payment })), lines.filter(line => line.depositId === depositId))
-    for (const [paymentId, savedLines] of saved) assigned.set(paymentId, savedLines)
+  const byInvoice = new Map<string, ReviewRow>()
+  for (const row of rows) {
+    if (row.paymentId && !byPayment.has(row.paymentId)) byPayment.set(row.paymentId, row)
+    if (row.id && !byInvoice.has(row.id)) byInvoice.set(row.id, row)
   }
+  const byDeposit = new Map(deposits.map(deposit => [deposit.id, deposit]))
   const fixes: ProposedFix[] = []
-  for (const item of ready) {
-    const { feeAmount, feeError } = feeForLines(item.row.paymentId, item.payment, assigned.get(item.choice.paymentId) ?? [], item.deposit.total)
+  for (const choice of choices) {
+    const row = (choice.paymentId ? byPayment.get(choice.paymentId) : undefined) ?? (choice.invoiceId ? byInvoice.get(choice.invoiceId) : undefined)
+    const deposit = byDeposit.get(choice.depositId)
+    if (!row || !deposit) continue
+    const matched = suggestions.filter(suggestion => suggestionMatchesChoice(suggestion, choice))
+    const saved = matched.flatMap(suggestion => suggestion.outside ? [suggestion.outside] : [])
+    let feeAmount = ""
+    let feeError = ""
+    let totalAmt = row.paymentId && row.paymentTotal ? row.paymentTotal : row.total
+    if (!row.paymentId) {
+      // The invoice and deposit are already paired. Use that invoice gross and the saved fee and net. Do not read the empty payment as $0 or compare the fee to a new difference.
+      const invoiceGross = matched.map(matchedInvoiceGross).find((amount): amount is number => Number.isFinite(amount))
+      const amount = invoiceGross ?? saved.reduce((sum, line) => sum + line.amountTotal, 0)
+      if (Number.isFinite(amount)) totalAmt = formatCurrency(amount)
+      if (saved.length === 0) {
+        feeError = `invoice ${row.id} was proposed for deposit ${deposit.id}, and no saved line was matched. This proposal cannot be submitted.`
+      } else {
+        const fee = saved.reduce((sum, line) => sum + (line.amountFee ?? 0), 0)
+        if (saved.some(line => line.amountFee == null)) {
+          feeError = `invoice ${row.id} is ${totalAmt} and the deposit lines total ${formatCurrency(saved.reduce((sum, line) => sum + (line.amountNet ?? 0), 0))}. No amount_fee is stored, so this proposal cannot be submitted.`
+        } else if (cents(fee) !== 0) {
+          feeAmount = formatCurrency(fee)
+        }
+      }
+    } else {
+      const paymentAmount = parsedMoney(row.paymentTotal)
+      const amount = Number.isNaN(paymentAmount) ? parsedMoney(row.total) : paymentAmount
+      const priced = feeForLines(row.paymentId, deposit.id, amount, saved, deposit.total)
+      feeAmount = priced.feeAmount
+      feeError = priced.feeError
+    }
     fixes.push({
-      paymentId: item.row.paymentId,
-      txnDate: item.row.paymentTxnDate,
-      totalAmt: item.row.paymentTotal,
-      originalAccount: item.row.depositAccount,
+      paymentId: row.paymentId,
+      invoiceId: row.id,
+      customerId: row.customerId,
+      txnDate: row.paymentTxnDate || row.txnDate,
+      totalAmt,
+      originalAccount: row.depositAccount || UNDEPOSITED_FUNDS,
       proposedAccount: UNDEPOSITED_FUNDS,
-      depositToAccountRef: item.deposit.accountId,
-      depositToAccountRefName: item.deposit.accountName,
-      lineAmount: item.row.paymentTotal,
-      linkedTxnId: item.row.paymentId,
-      linkedTxnType: "Payment",
-      depositId: item.deposit.id,
-      depositTotal: formatCurrency(item.deposit.total),
+      depositToAccountRef: deposit.accountId,
+      depositToAccountRefName: deposit.accountName,
+      lineAmount: totalAmt,
+      linkedTxnId: row.paymentId || row.id,
+      linkedTxnType: row.paymentId ? "Payment" : "Invoice",
+      depositId: deposit.id,
+      depositTotal: formatCurrency(deposit.total),
+      transactionIds: saved.map(line => line.transactionId),
       feeAmount,
       feeError,
     })
@@ -489,6 +616,8 @@ export function proposeDirectPaymentFixes(rows: ReviewRow[], accountNames: Map<s
     seen.add(row.paymentId)
     fixes.push({
       paymentId: row.paymentId,
+      invoiceId: row.id,
+      customerId: row.customerId,
       txnDate: row.paymentTxnDate,
       totalAmt: row.paymentTotal,
       originalAccount: row.depositAccount,
@@ -500,6 +629,7 @@ export function proposeDirectPaymentFixes(rows: ReviewRow[], accountNames: Map<s
       linkedTxnType: "Payment",
       depositId: "",
       depositTotal: row.paymentTotal,
+      transactionIds: [],
       feeAmount: "",
       feeError: "",
     })
